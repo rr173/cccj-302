@@ -193,6 +193,206 @@ GET /api/channel/publications/demo/rules
 成功保存后，同一凭据可安全重发相同表单；服务只推进本次实际写入字段的快照基线，
 未改动地区仍保留最初读表时的修订号，因此之后第一次编辑该地区时仍能检测到读表后的变化。
 
+## 门店补货订单、库存与模拟承运（新增）
+
+在原有规则服务上新增：门店按**订单号**下单到指定收货地区，购买若干**不同刊物期次**
+的正整数册数；仓库可补录各期库存、发货、撤单、查询订单与各期
+**可订 / 预留 / 已发**册数。同一期库存由所有地区订单共用。
+
+新增组件：
+
+```text
+carrier_server.py        # 仅用标准库的独立 HTTP 模拟承运服务（SQLite 持久化、可注入“响应丢失”）
+app/orders_service.py    # 订单/库存/发货/撤单/恢复的事务与并发规则
+app/orders_api.py        # /api/orders、/api/issues、/api/admin/recover 等路由
+app/carrier_client.py    # HTTP 承运网关 + 零配置内嵌承运（未设 CARRIER_BASE_URL 时）
+app/recover.py           # python3 -m app.recover 命令行恢复入口
+demo_orders.py           # 一键端到端演示（含承运确认后断响应、重启订单服务、恢复收尾）
+tests/test_orders.py     # 订单行为 + 并发 + 真实 HTTP 承运故障恢复测试
+```
+
+### 一键本地演示（推荐先跑）
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 demo_orders.py
+```
+
+脚本会在临时目录启动真实的承运子进程和 Uvicorn 订单服务子进程，自动断言：
+
+- 下单整单校验、预留库存、同单号相同内容重放返回原订单、不同内容 `409`；
+- 同一期库存跨地区共用、库存不足整单拒绝；
+- 下单时发行规则校验、首次发货前复检并拦截停发刊物、拦截后不调用承运；
+- 未受理发货可直接撤单释放预留；
+- **承运确认发货后断开响应 → 订单服务保留预留并返回 `202` → 重启订单服务进程 →
+  查询仍是 `accepted` 且库存未动 → 调恢复入口收尾 → 唯一运单、预留转已发、库存正确**；
+- 重复恢复不二次动账、迟到撤单得到同一个已发结果；
+- 重启承运服务后裁决与运单仍在；
+- 承运先确认取消（响应再丢失）时，恢复后才释放预留。
+
+看到 `演示完成：所有断言通过 ✅` 即全部符合预期。
+
+### 手动操作说明（两个终端 + curl）
+
+```bash
+python3 -m pip install -r requirements.txt
+
+# 终端 1：启动独立模拟承运服务（状态写入 /tmp/carrier.db，重启不丢）
+python3 carrier_server.py --host 127.0.0.1 --port 9100 --db /tmp/carrier.db
+
+# 终端 2：启动订单/规则服务，指向承运服务
+RULES_DB=/tmp/orders.db \
+CARRIER_BASE_URL=http://127.0.0.1:9100 \
+  python3 -m uvicorn app.main:app --port 8000
+```
+
+> 不设置 `CARRIER_BASE_URL` 时，订单服务使用同一个 SQLite 库里的内嵌承运实现，
+> 发货/撤单同样立即得到裁决，便于快速试用和测试；但“响应丢失 + 进程重启”
+> 演示需要使用上面的独立 HTTP 承运。
+
+补录期次与库存（`demo` 刊物来自种子数据）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/issues \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"DEMO-W01","publication_id":"demo","label":"示例周刊2026第1期"}'
+
+curl -s -X POST http://127.0.0.1:8000/api/issues/DEMO-W01/stock-in \
+  -H 'Content-Type: application/json' -d '{"amount":10}'
+```
+
+下单（订单号由调用方指定；行内 `issue_id` 不可重复，`quantity` 必须正整数）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/orders \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "order_no":"PO-2026-0001",
+    "region_code":"CN",
+    "lines":[{"issue_id":"DEMO-W01","quantity":3}]
+  }'
+# 201 新建；同单号+相同内容重放 -> 200 且响应体与首次完全一致（X-Idempotent-Replay: true）
+# 同单号+不同内容 -> 409 order_content_conflict
+```
+
+查询：
+
+```bash
+curl -s http://127.0.0.1:8000/api/orders/PO-2026-0001      # 订单 + 每行 + 各期当前库存三量
+curl -s http://127.0.0.1:8000/api/orders                   # 列表（?status=&region=）
+curl -s http://127.0.0.1:8000/api/issues/DEMO-W01          # 该期 total/available/reserved/shipped
+curl -s 'http://127.0.0.1:8000/api/issues/DEMO-W01/availability?region=CN'
+```
+
+发货、撤单：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/orders/PO-2026-0001/ship    # 首次会复检现行规则
+curl -s -X POST http://127.0.0.1:8000/api/orders/PO-2026-0001/cancel
+```
+
+模拟“承运确认但响应丢失”，再重启订单服务并恢复：
+
+```bash
+# 让承运丢弃下一次 ship 的 HTTP 响应（裁决已落库）
+curl -s -X POST http://127.0.0.1:9100/admin/faults \
+  -H 'Content-Type: application/json' -d '{"drop_next_ship":1}'
+
+curl -i -X POST http://127.0.0.1:8000/api/orders/PO-2026-0001/ship
+# HTTP/1.1 202 Accepted，status=accepted，库存仍 reserved
+
+# 承运侧其实已经确认并生成唯一运单：
+curl -s http://127.0.0.1:9100/carrier/orders/PO-2026-0001
+
+# 此时可 Ctrl-C 停掉订单服务，再用相同环境变量/RULES_DB 重启，然后：
+curl -s -X POST http://127.0.0.1:8000/api/admin/recover
+# 或只收尾一单：
+curl -s -X POST http://127.0.0.1:8000/api/orders/PO-2026-0001/recover
+# 或命令行：
+python3 -m app.recover --base-url http://127.0.0.1:8000
+```
+
+承运服务自身也可以重启（同一个 `--db` 文件），裁决和运单不丢。
+承运故障注入还支持 `{"drop_next_cancel":1}` 与 `{"drop_next":"ship","count":2}`。
+
+### 订单状态与库存恒等式
+
+每期库存三个账：`total_units`（累计补录）、`reserved_units`（预留中）、
+`shipped_units`（最终已发），恒有：
+
+```text
+可订 available = total_units - reserved_units - shipped_units   （且四者均非负）
+```
+
+订单状态机：
+
+```text
+                 下单（每行有货 + 当地当前允许发行）
+                            │
+                            ▼
+                        reserved
+              直接撤单 ┌────┴────┐ 首次发货复检通过并受理
+          (cancel_kind=direct)   │ （复检失败 -> 409 ship_blocked_by_rules，仍 reserved）
+                            ▼
+                        accepted         承运结果未明（超时/断响应/查无结果）
+                       ╱        ╲         → 停留在此，预留保留，返回 202
+        承运确认 shipped      承运确认 canceled
+                     ╲        ╱
+                      ▼      ▼
+                  shipped  canceled (cancel_kind=carrier)
+                  reserved→shipped      reserved 释放（可订恢复）
+                  唯一 waybill_no
+```
+
+约定：
+
+- **下单**在一个 `BEGIN IMMEDIATE` 事务内完成查重、内容比对、库存与规则校验、
+  写单、写预留和库存流水；任一条件不满足整单回滚。
+- **同单号幂等**：规范化内容（地区 + 按期次排序的行/册数）做 SHA-256；
+  相同返回原订单（首次 `201`、重放 `200`，响应体一致），不同 `409 order_content_conflict`。
+- **首次发货复检**现行发行规则（复用 `_load_state` 的实际布尔值），有刊物在收货地区
+  不允许发行就返回 `409 ship_blocked_by_rules`，不调用承运；受理（进入 `accepted`）后
+  不再因规则变化改判。
+- **撤单分界**：`reserved` 可直接条件更新为 `canceled/direct` 并释放预留；
+  `accepted` 后必须请求承运取消并按承运裁决收尾。
+- **承运第一确认者胜**：承运侧用 `BEGIN IMMEDIATE` 保证 ship/cancel 谁先提交谁决定，
+  重试返回同一结果与同一运单，迟到的竞争操作得到 `409` + 已决定结果；运单号全局唯一。
+- **收尾恰好一次**：本地以 `UPDATE ... WHERE status='accepted'` 作为线性化点，
+  只有影响行数为 1 的事务调整库存；`stock_movements.idem_key`
+  （`{单号}:reserve|ship|direct_cancel|carrier_cancel:{期次}`）唯一约束兜底。
+  重复/并发恢复、重复发货或撤单都不会多发或重复动账。
+- **不确定不等于取消**：超时、连接被重置、`5xx` 只记录 `last_carrier_error`；
+  `GET` 承运返回 `404` 时恢复流程会按本地意图幂等重发 ship/cancel，
+  但在拿到承运的明确 `shipped/canceled` 前绝不释放或结转库存。
+
+### 新增 HTTP 接口速查
+
+主路径（同时提供 `/api/replenishment-orders`、`/api/store/...`、
+`/api/warehouse/...` 等别名；请求字段兼容 `order_no/order_id`、
+`region_code/region`、`lines/items`、`issue_id/issue`、`quantity/qty/copies` 等写法）：
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /api/issues`（`/api/warehouse/issues`） | 建立期次 `{id, publication_id, label}` |
+| `GET /api/issues`（`/api/inventory`、`/api/stock` 等） | 各期可订/预留/已发/累计 |
+| `GET /api/issues/{id}`、`GET /api/issues/{id}/availability?region=CN` | 单期库存（可带地区发行判定） |
+| `POST /api/issues/{id}/stock-in` | 仓库补录库存 `{amount}`，支持 `Idempotency-Key` |
+| `POST /api/warehouse/stock-in` | 同上，期次号放在 body |
+| `GET /api/warehouse/movements` | 库存流水（恰好一次动账的审计记录） |
+| `POST /api/orders`、`PUT /api/orders/{order_no}` | 下单/幂等重放 |
+| `GET /api/orders/{order_no}`、`GET /api/orders` | 订单详情（含每行与各期三量）/列表 |
+| `POST /api/orders/{no}/ship`（`/dispatch`、`/deliver`） | 首次复检 + 受理发货；不确定时 `202` |
+| `POST /api/orders/{no}/cancel` | 直接撤单或请求承运取消 |
+| `POST /api/orders/{no}/recover`（`/reconcile`） | 单订单主动恢复 |
+| `POST /api/admin/recover`（`/api/recover`、`/api/recovery`） | 扫描全部 `accepted` 订单收尾 |
+| 承运：`POST /carrier/shipments`、`POST /carrier/cancellations`、`GET /carrier/orders/{no}` | 模拟承运 |
+| 承运：`POST /admin/faults`、`GET /admin/orders` | 故障注入 / 运营查看 |
+
+环境变量：`RULES_DB`（订单与规则同一个 SQLite 库）、
+`CARRIER_BASE_URL`（设置后走 HTTP 模拟承运；不设则用内嵌承运）、
+`CARRIER_TIMEOUT`、`ORDER_SERVICE_URL`（`python3 -m app.recover` 使用）。
+承运进程另有 `--db/--port/--drop-ship/--drop-cancel` 与 `CARRIER_DB`。
+
 ## 测试
 
 ```bash
@@ -204,14 +404,32 @@ python3 -m pytest -q
 变化后改回仍冲突、名称冲突、默认值冲突、默认值变化但旧端未编辑时跳过、
 显式设置不受默认值影响、完整表单校验、读取者/刊物绑定和凭据重复发送。
 
+新增 `tests/test_orders.py` 另覆盖：期次库存与幂等补录、下单预留/重放/内容冲突、
+重复期次行与正整数校验、库存不足整单拒绝、跨地区共用库存、下单与首次发货的规则拦截、
+受理后停发不改判、直接撤单与承运裁决撤单、超时/查无结果不等于取消、
+并发超卖恰好一单成功、并发同单号提交只预留一次、10 轮 ship/cancel 混战下
+库存绝无半套结果，以及真实 HTTP 承运“确认后断响应” + 6 线程并发恢复只动账一次。
+
+```bash
+python3 -m pytest -q          # 原 15 个规则测试 + 订单/承运测试
+python3 demo_orders.py        # 含真实进程重启的端到端演示
+python3 example.py            # 原规则双客户端/重启/冲突演示，保持不变
+```
+
 ## 目录
 
 ```text
 app/
-  database.py   # SQLite schema、连接、种子数据
-  models.py     # Pydantic 请求模型
-  service.py    # 规则、快照、字段级冲突与事务
-  main.py       # FastAPI 路由和错误响应
-example.py      # 可直接运行的双客户端/重启/冲突示例
-tests/          # 行为测试
+  database.py        # SQLite schema、连接、种子数据（含订单/库存/承运裁决新表）
+  models.py          # Pydantic 请求模型
+  service.py         # 规则、快照、字段级冲突与事务（未改原接口行为）
+  main.py            # FastAPI 路由和错误响应（include 订单路由）
+  orders_service.py  # 补货订单、库存、发货/撤单裁决、恢复
+  orders_api.py      # 订单/库存/恢复 HTTP 路由与兼容别名
+  carrier_client.py  # HTTP 承运网关 + 内嵌承运
+  recover.py         # python3 -m app.recover 命令行恢复入口
+carrier_server.py    # 可独立运行的标准库 HTTP 模拟承运服务
+example.py           # 原规则示例
+demo_orders.py       # 补货订单 + 断响应 + 重启恢复端到端演示
+tests/               # 行为测试（规则 + 订单并发/承运集成）
 ```

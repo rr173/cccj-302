@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from . import service
 from .database import init_db
+from .orders_api import router as orders_router
 from .models import (
     GroupDefaultRequest,
     NewPublicationPatchRequest,
@@ -36,6 +37,13 @@ app = FastAPI(
     ),
     lifespan=lifespan,
 )
+
+app.include_router(orders_router)
+
+# Initialize at import time too, so ``TestClient(app)`` used without a
+# ``with`` block still sees the schema. Idempotent; the lifespan calls it
+# again on real startup.
+init_db(seed_demo=True)
 
 
 @app.exception_handler(service.ApiError)
@@ -76,6 +84,15 @@ def root() -> dict[str, object]:
             "channel_rules": "/api/channel/publications/{publication_id}/rules",
             "group_defaults": "/api/group/defaults",
             "group_default_put": "/api/group/regions/{region_code}/default",
+            "orders_create": "POST /api/orders",
+            "orders_get": "GET /api/orders/{order_no}",
+            "orders_list": "GET /api/orders",
+            "orders_ship": "POST /api/orders/{order_no}/ship",
+            "orders_cancel": "POST /api/orders/{order_no}/cancel",
+            "orders_recover_one": "POST /api/orders/{order_no}/recover",
+            "recovery_run": "POST /api/admin/recover",
+            "issues": "GET/POST /api/issues",
+            "issue_stock_in": "POST /api/issues/{issue_id}/stock-in",
         },
         "reader_header": "X-Reader-Id is required by the old form/save API",
     }

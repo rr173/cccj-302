@@ -10,6 +10,15 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("RULES_DB", PROJECT_ROOT / "rules.db"))
 
+
+def get_db_path() -> Path:
+    """Resolve the database path per connection.
+
+    Reading RULES_DB here (instead of only at import time) keeps test
+    modules isolated even when another test module imported ``app`` first.
+    """
+    return Path(os.environ.get("RULES_DB", str(DB_PATH)))
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS regions (
     code TEXT PRIMARY KEY,
@@ -54,6 +63,86 @@ CREATE TABLE IF NOT EXISTS edit_credentials (
 
 CREATE INDEX IF NOT EXISTS idx_edit_credentials_publication
     ON edit_credentials(publication_id, reader_id);
+
+-- ---------- Replenishment orders / issue inventory ----------
+
+CREATE TABLE IF NOT EXISTS issues (
+    id TEXT PRIMARY KEY,
+    publication_id TEXT NOT NULL REFERENCES publications(id) ON DELETE RESTRICT,
+    label TEXT NOT NULL DEFAULT '',
+    -- Total units ever recorded via stock-in. 可订 = total - reserved - shipped.
+    total_units INTEGER NOT NULL DEFAULT 0 CHECK (total_units >= 0),
+    reserved_units INTEGER NOT NULL DEFAULT 0 CHECK (reserved_units >= 0),
+    shipped_units INTEGER NOT NULL DEFAULT 0 CHECK (shipped_units >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS replenishment_orders (
+    order_no TEXT PRIMARY KEY,
+    region_code TEXT NOT NULL REFERENCES regions(code) ON DELETE RESTRICT,
+    request_hash TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    -- reserved: order accepted, stock reserved, shipment not yet rule-accepted
+    -- accepted:  first shipment passed the rule re-check and was handed to
+    --            carrier processing; carrier verdict still pending/unknown
+    -- shipped / canceled: terminal, stock books fully settled
+    status TEXT NOT NULL CHECK (
+        status IN ('reserved', 'accepted', 'shipped', 'canceled')
+    ),
+    cancel_kind TEXT CHECK (cancel_kind IN ('direct', 'carrier')),
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+    -- idle | ship_pending | cancel_pending | shipped | canceled
+    carrier_state TEXT NOT NULL DEFAULT 'idle',
+    waybill_no TEXT,
+    rule_check_json TEXT,
+    last_carrier_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    accepted_at TEXT,
+    finalized_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_waybill
+    ON replenishment_orders(waybill_no) WHERE waybill_no IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_orders_status ON replenishment_orders(status);
+
+CREATE TABLE IF NOT EXISTS order_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_no TEXT NOT NULL
+        REFERENCES replenishment_orders(order_no) ON DELETE CASCADE,
+    issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE RESTRICT,
+    publication_id TEXT NOT NULL REFERENCES publications(id) ON DELETE RESTRICT,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    UNIQUE(order_no, issue_id)
+);
+
+-- Append-only inventory ledger. idem_key makes every stock movement
+-- exactly-once even if finalization/recovery runs more than once.
+CREATE TABLE IF NOT EXISTS stock_movements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    idem_key TEXT NOT NULL UNIQUE,
+    issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE RESTRICT,
+    delta_total INTEGER NOT NULL DEFAULT 0,
+    delta_reserved INTEGER NOT NULL DEFAULT 0,
+    delta_shipped INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL,
+    ref_order_no TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- Used only by the zero-setup embedded carrier gateway. The standalone HTTP
+-- mock carrier (carrier_server.py) keeps its own separate SQLite file.
+CREATE TABLE IF NOT EXISTS carrier_decisions (
+    order_no TEXT PRIMARY KEY,
+    decision TEXT NOT NULL CHECK (decision IN ('shipped', 'canceled')),
+    waybill_no TEXT UNIQUE,
+    ship_calls INTEGER NOT NULL DEFAULT 0,
+    cancel_calls INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -62,11 +151,17 @@ def now_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    db_path = get_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(
-        DB_PATH,
+        str(db_path),
         timeout=10,
         isolation_level=None,  # explicit BEGIN IMMEDIATE / COMMIT
+        # FastAPI may enter a sync generator dependency, run the endpoint and
+        # run teardown on different anyio worker threads under concurrency.
+        # Each request owns one connection and uses it serially, so dropping
+        # the same-thread check is safe; BEGIN IMMEDIATE serializes writers.
+        check_same_thread=False,
     )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
