@@ -229,6 +229,192 @@ CREATE TABLE IF NOT EXISTS carrier_decisions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- ---------- Consignment (寄售) -------------------------------------------
+-- A consignment order is a normal replenishment order (same stock/shipment
+-- state machine) plus a fixed store and a fixed per-issue consignment unit
+-- price.  Ordinary orders have no row here and never become consignment.
+CREATE TABLE IF NOT EXISTS consignment_orders (
+    order_no TEXT PRIMARY KEY
+        REFERENCES replenishment_orders(order_no) ON DELETE RESTRICT,
+    store_code TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_consignment_orders_store
+    ON consignment_orders(store_code);
+
+-- Per-issue consignment price fixed at order time, in integer cents (分).
+CREATE TABLE IF NOT EXISTS consignment_prices (
+    order_no TEXT NOT NULL
+        REFERENCES replenishment_orders(order_no) ON DELETE CASCADE,
+    issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE RESTRICT,
+    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents > 0),
+    PRIMARY KEY (order_no, issue_id)
+);
+
+-- Store sales reports (实销单): only confirmed-shipped consignment goods can
+-- be reported.  Each document has its own business number; identical retries
+-- replay, different content for the same number conflicts.
+CREATE TABLE IF NOT EXISTS consignment_sales (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sale_no TEXT NOT NULL UNIQUE,
+    order_no TEXT NOT NULL
+        REFERENCES replenishment_orders(order_no) ON DELETE RESTRICT,
+    waybill_no TEXT NOT NULL,
+    store_code TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_consignment_sales_order
+    ON consignment_sales(order_no);
+CREATE INDEX IF NOT EXISTS idx_consignment_sales_store
+    ON consignment_sales(store_code);
+
+CREATE TABLE IF NOT EXISTS consignment_sale_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sale_id INTEGER NOT NULL
+        REFERENCES consignment_sales(id) ON DELETE CASCADE,
+    issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE RESTRICT,
+    -- NULL batch_no means unbatched copies, counted separately.
+    batch_no TEXT,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    -- Price copied from the order at posting time; immutable afterwards.
+    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents > 0),
+    -- Set once when a settlement bill includes this line.
+    settlement_id INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE(sale_id, issue_id, batch_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sale_lines_sale ON consignment_sale_lines(sale_id);
+CREATE INDEX IF NOT EXISTS idx_sale_lines_settlement
+    ON consignment_sale_lines(settlement_id);
+
+-- Partial corrections (实销更正): reduce an original sale without overwriting
+-- it and without any physical goods movement.
+CREATE TABLE IF NOT EXISTS consignment_corrections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    correction_no TEXT NOT NULL UNIQUE,
+    sale_id INTEGER NOT NULL
+        REFERENCES consignment_sales(id) ON DELETE RESTRICT,
+    order_no TEXT NOT NULL
+        REFERENCES replenishment_orders(order_no) ON DELETE RESTRICT,
+    store_code TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_consignment_corrections_order
+    ON consignment_corrections(order_no);
+
+CREATE TABLE IF NOT EXISTS consignment_correction_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    correction_id INTEGER NOT NULL
+        REFERENCES consignment_corrections(id) ON DELETE CASCADE,
+    sale_line_id INTEGER NOT NULL
+        REFERENCES consignment_sale_lines(id) ON DELETE RESTRICT,
+    issue_id TEXT NOT NULL,
+    batch_no TEXT,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    settlement_id INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE(correction_id, sale_line_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_correction_lines_sale_line
+    ON consignment_correction_lines(sale_line_id);
+CREATE INDEX IF NOT EXISTS idx_correction_lines_settlement
+    ON consignment_correction_lines(settlement_id);
+
+-- Consignment waybill returns (寄售退回): one document may mix unsold copies
+-- (only consume reportable slack, never touch money) and sold copies
+-- (reference the original sale line and reverse its charge).
+CREATE TABLE IF NOT EXISTS consignment_returns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    return_no TEXT NOT NULL UNIQUE,
+    order_no TEXT NOT NULL
+        REFERENCES replenishment_orders(order_no) ON DELETE RESTRICT,
+    waybill_no TEXT NOT NULL,
+    store_code TEXT NOT NULL,
+    total_units INTEGER NOT NULL CHECK (total_units > 0),
+    content_hash TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_consignment_returns_order
+    ON consignment_returns(order_no);
+CREATE INDEX IF NOT EXISTS idx_consignment_returns_store
+    ON consignment_returns(store_code);
+
+CREATE TABLE IF NOT EXISTS consignment_return_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    return_id INTEGER NOT NULL
+        REFERENCES consignment_returns(id) ON DELETE CASCADE,
+    -- unsold: never settled, only reduces reportable quantity.
+    -- sold:   reverses money against the referenced original sale line.
+    kind TEXT NOT NULL CHECK (kind IN ('unsold', 'sold')),
+    issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE RESTRICT,
+    batch_no TEXT,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    -- Required for kind='sold'; the original sale line being reversed.
+    sale_line_id INTEGER
+        REFERENCES consignment_sale_lines(id) ON DELETE RESTRICT,
+    settlement_id INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE(return_id, kind, issue_id, batch_no, sale_line_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_return_lines_return ON consignment_return_lines(return_id);
+CREATE INDEX IF NOT EXISTS idx_return_lines_sale_line
+    ON consignment_return_lines(sale_line_id);
+CREATE INDEX IF NOT EXISTS idx_return_lines_settlement
+    ON consignment_return_lines(settlement_id);
+
+-- Settlement bills (结算单): all currently-unsettled sale / correction /
+-- sold-return lines of one store are frozen into one immutable bill.
+CREATE TABLE IF NOT EXISTS consignment_settlements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_no TEXT NOT NULL UNIQUE,
+    store_code TEXT NOT NULL,
+    -- Signed total in cents; zero and negative totals are allowed.
+    total_amount_cents INTEGER NOT NULL,
+    content_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_settlements_store
+    ON consignment_settlements(store_code);
+
+CREATE TABLE IF NOT EXISTS consignment_settlement_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_id INTEGER NOT NULL
+        REFERENCES consignment_settlements(id) ON DELETE CASCADE,
+    -- sale | correction | sold_return
+    source_type TEXT NOT NULL
+        CHECK (source_type IN ('sale', 'correction', 'sold_return')),
+    source_doc_id INTEGER NOT NULL,
+    source_doc_no TEXT NOT NULL,
+    source_line_id INTEGER NOT NULL,
+    order_no TEXT NOT NULL,
+    waybill_no TEXT NOT NULL,
+    issue_id TEXT NOT NULL,
+    batch_no TEXT,
+    -- Copies are always a positive integer; the sign is carried by amount.
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents > 0),
+    -- Signed amount in cents (sale positive, correction/return negative).
+    amount_cents INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_settlement_entries_settlement
+    ON consignment_settlement_entries(settlement_id);
 """
 
 

@@ -11,6 +11,7 @@ from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from . import service
+from .consignment_api import router as consignment_router
 from .database import init_db
 from .orders_api import router as orders_router
 from .models import (
@@ -39,6 +40,7 @@ app = FastAPI(
 )
 
 app.include_router(orders_router)
+app.include_router(consignment_router)
 
 # Initialize at import time too, so ``TestClient(app)`` used without a
 # ``with`` block still sees the schema. Idempotent; the lifespan calls it
@@ -97,6 +99,13 @@ def root() -> dict[str, object]:
             "recalls": "POST /api/recalls, GET /api/recalls/{recall_id}",
             "issue_recall": "POST /api/issues/{issue_id}/recalls",
             "returns": "POST /api/returns, GET /api/returns",
+            "consignment_sales": "POST /api/consignment/sales",
+            "consignment_corrections": "POST /api/consignment/corrections",
+            "consignment_returns": "POST /api/consignment/returns",
+            "consignment_settlements": "POST /api/consignment/settlements",
+            "consignment_waybill_status": (
+                "GET /api/consignment/waybills/{waybill_no}/status"
+            ),
         },
         "reader_header": "X-Reader-Id is required by the old form/save API",
     }

@@ -51,7 +51,7 @@ def return_envelope(rep: dict[str, Any]) -> dict[str, Any]:
 
 def normalize_order_payload(
     body: dict[str, Any], path_order_no: str | None = None
-) -> tuple[str, str, list[dict[str, Any]]]:
+) -> tuple[str, str, list[dict[str, Any]], dict[str, Any] | None]:
     if not isinstance(body, dict):
         raise svc.OrderError(422, "invalid_body", "JSON object required")
     order_no = svc.first_key(
@@ -78,7 +78,43 @@ def normalize_order_payload(
     lines = svc.first_key(
         body, "lines", "items", "entries", "order_lines", "orderLines", "publications"
     )
-    return svc.clean_order_no(order_no), str(region) if region else "", lines
+    # Consignment block is validated after issue ids are normalized inside
+    # the service layer; absence means an ordinary order.
+    consignment_payload = _extract_consignment_payload(body, lines or [])
+    return (
+        svc.clean_order_no(order_no),
+        str(region) if region else "",
+        lines,
+        consignment_payload,
+    )
+
+
+def _extract_consignment_payload(
+    body: dict[str, Any], raw_lines: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    from . import consignment_service as consign
+
+    normalized = svc.normalize_lines(raw_lines)
+    # Per-line prices live on the raw line objects; normalize_lines keeps
+    # only issue_id/quantity, so lift them onto the normalized lines first.
+    for normalized_line, raw_line in zip(normalized, raw_lines):
+        if isinstance(raw_line, dict):
+            price = svc.first_key(
+                raw_line,
+                "unit_price_cents",
+                "unitPriceCents",
+                "unit_price",
+                "unitPrice",
+                "consignment_price_cents",
+                "price_cents",
+                "price",
+            )
+            if price is not None:
+                normalized_line["unit_price_cents"] = price
+    store_code, prices = consign.extract_consignment(body, normalized)
+    if store_code is None:
+        return None
+    return {"store_code": store_code, "prices": prices}
 
 
 # ---------------------------------------------------------------------------
@@ -392,10 +428,12 @@ def create_order(
     db: DbConn,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> dict[str, Any]:
-    order_no, region, lines = normalize_order_payload(body)
+    order_no, region, lines, consignment = normalize_order_payload(body)
     if not order_no and idempotency_key:
         order_no = svc.clean_order_no(idempotency_key)
-    rep, created = svc.create_order(db, order_no, region, lines)
+    rep, created = svc.create_order(
+        db, order_no, region, lines, consignment=consignment
+    )
     response.status_code = 201 if created else 200
     # Metadata goes in headers so a replay body is exactly the original order.
     response.headers["X-Order-Created"] = "true" if created else "false"
@@ -408,8 +446,10 @@ def create_order(
 def put_order(
     order_no: str, body: dict[str, Any], response: Response, db: DbConn
 ) -> dict[str, Any]:
-    order_no2, region, lines = normalize_order_payload(body, order_no)
-    rep, created = svc.create_order(db, order_no2, region, lines)
+    order_no2, region, lines, consignment = normalize_order_payload(body, order_no)
+    rep, created = svc.create_order(
+        db, order_no2, region, lines, consignment=consignment
+    )
     response.status_code = 201 if created else 200
     response.headers["X-Order-Created"] = "true" if created else "false"
     response.headers["X-Idempotent-Replay"] = "false" if created else "true"

@@ -45,6 +45,19 @@ def clean_order_tables():
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM return_lines")
         conn.execute("DELETE FROM returns")
+        # Consignment tables reference orders/issues; clear them before the
+        # core order tables so the foreign-key constraints stay satisfied when
+        # test modules share one RULES_DB file.
+        conn.execute("DELETE FROM consignment_settlement_entries")
+        conn.execute("DELETE FROM consignment_settlements")
+        conn.execute("DELETE FROM consignment_return_lines")
+        conn.execute("DELETE FROM consignment_returns")
+        conn.execute("DELETE FROM consignment_correction_lines")
+        conn.execute("DELETE FROM consignment_corrections")
+        conn.execute("DELETE FROM consignment_sale_lines")
+        conn.execute("DELETE FROM consignment_sales")
+        conn.execute("DELETE FROM consignment_prices")
+        conn.execute("DELETE FROM consignment_orders")
         conn.execute("DELETE FROM shipments")
         conn.execute("DELETE FROM shipment_allocations")
         conn.execute("DELETE FROM recalls")

@@ -1044,7 +1044,7 @@ def record_return(
         requested = sum(line["quantity"] for line in lines)
         prior_rows = conn.execute(
             """
-            SELECT sa.id, sa.quantity, sa.returned_units
+            SELECT sa.id, sa.quantity, sa.returned_units, sa.issue_id, sa.batch_no
             FROM shipment_allocations sa
             JOIN recalls r ON r.issue_id = sa.issue_id AND r.batch_no = sa.batch_no
             WHERE sa.order_no = ? AND r.id = ?
@@ -1070,6 +1070,45 @@ def record_return(
                     "remaining": max(0, capacity - prior_total),
                 },
             )
+
+        # On a consignment waybill the physical-only recall return is still
+        # recovered stock, so it must respect the same waybill invariant as a
+        # consignment unsold return: net_sold + recovered <= shipped.  This
+        # entry never carries money or sales attribution; it simply cannot
+        # take back more physical copies than remain reportable on each
+        # (issue, batch), and it cannot bypass the consignment checks.
+        consignment_row = conn.execute(
+            "SELECT 1 FROM consignment_orders WHERE order_no = ?", (order_no,)
+        ).fetchone()
+        if consignment_row is not None:
+            from . import consignment_service as consign
+
+            requested_by_key: dict[tuple[str, str | None], int] = {}
+            for line in lines:
+                key = (line["issue_id"], line["batch_no"])
+                requested_by_key[key] = requested_by_key.get(key, 0) + line["quantity"]
+            for (issue_id, batch_no), qty in requested_by_key.items():
+                counters = consign.waybill_counters(
+                    conn, order_no, issue_id, batch_no
+                )
+                if qty > counters["reportable"]:
+                    conn.execute("ROLLBACK")
+                    raise OrderError(
+                        409,
+                        "return_exceeds_shipped",
+                        "on a consignment waybill, physical recall returns plus "
+                        "net sold copies cannot exceed the quantity shipped; "
+                        "sold copies must come back as a sold consignment return",
+                        {
+                            "recall_id": int(recall["id"]),
+                            "order_no": order_no,
+                            "waybill_no": waybill_no,
+                            "issue_id": issue_id,
+                            "batch_no": batch_no,
+                            "requested": qty,
+                            **counters,
+                        },
+                    )
 
         ts = now_iso()
         cur = conn.execute(
@@ -1457,17 +1496,41 @@ def create_order(
     order_no: str,
     region_code: str,
     raw_lines: list[dict[str, Any]],
+    consignment: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Create + reserve, or replay/conflict on duplicate order_no.
 
     Returns (representation, created).  Same order_no + same content replays
     the original order; same order_no + different content -> 409.
+
+    ``consignment`` is ``None`` for an ordinary order, or
+    ``{"store_code": str, "prices": {issue_id: cents}}``.  The store and the
+    per-issue unit prices are fixed at order time and are part of the
+    idempotency content, so same-number retries compare them too.  Existing
+    ordinary orders are never turned into consignment orders.
     """
+    from . import consignment_service as consign
+
     order_no = clean_order_no(order_no)
     if not region_code or not str(region_code).strip():
         raise OrderError(422, "invalid_region", "region_code is required")
     region_code = str(region_code).strip().upper()
     lines = normalize_lines(raw_lines)
+    is_consignment = bool(consignment)
+    if is_consignment:
+        store_code = consign.clean_store_code(consignment.get("store_code"))
+        raw_prices = consignment.get("prices") or {}
+        if not isinstance(raw_prices, dict) or not raw_prices:
+            raise OrderError(
+                422,
+                "missing_consignment_price",
+                "every order line needs a positive integer consignment "
+                "unit price in cents",
+            )
+        consignment_prices = {
+            str(issue_id): parse_positive_int(price, "unit_price_cents")
+            for issue_id, price in raw_prices.items()
+        }
 
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -1485,7 +1548,34 @@ def create_order(
             {"issue_id": line["issue_id"], "quantity": line["quantity"]}
             for line in resolved
         ]
-        canonical, request_hash = canonical_content(region_code, hash_input_lines)
+        if is_consignment:
+            resolved_issue_ids = {line["issue_id"] for line in resolved}
+            missing = sorted(resolved_issue_ids - set(consignment_prices))
+            if missing:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    422,
+                    "missing_consignment_price",
+                    "every order line needs a positive integer consignment "
+                    "unit price in cents",
+                    {"issues_without_price": missing},
+                )
+            extra = sorted(set(consignment_prices) - resolved_issue_ids)
+            if extra:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    422,
+                    "unexpected_consignment_price",
+                    "consignment prices may only name issues present in the order",
+                    {"extra_price_issues": extra},
+                )
+            canonical, request_hash = consign.canonical_consignment_order(
+                region_code, hash_input_lines, store_code, consignment_prices
+            )
+        else:
+            canonical, request_hash = canonical_content(
+                region_code, hash_input_lines
+            )
 
         existing = conn.execute(
             "SELECT * FROM replenishment_orders WHERE order_no = ?", (order_no,)
@@ -1504,6 +1594,17 @@ def create_order(
                 )
             conn.execute("COMMIT")
             return get_order(conn, order_no), False
+        existing_consignment = conn.execute(
+            "SELECT 1 FROM consignment_orders WHERE order_no = ?", (order_no,)
+        ).fetchone()
+        if existing_consignment is not None and not is_consignment:
+            conn.execute("ROLLBACK")
+            raise OrderError(
+                409,
+                "order_content_conflict",
+                "order_no already exists as a consignment order",
+                {"order_no": order_no},
+            )
 
         # Whole-order acceptance: every line must currently have enough
         # *healthy* stock.  Recalled copies are already quarantined and new
@@ -1613,6 +1714,31 @@ def create_order(
                     ts,
                 ),
             )
+
+        if is_consignment:
+            # Store and unit prices are fixed with the order and never change
+            # afterwards (not even after settlement or price-list updates).
+            conn.execute(
+                """
+                INSERT INTO consignment_orders (
+                    order_no, store_code, created_at, updated_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (order_no, store_code, ts, ts),
+            )
+            for line in resolved:
+                conn.execute(
+                    """
+                    INSERT INTO consignment_prices (
+                        order_no, issue_id, unit_price_cents
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (
+                        order_no,
+                        line["issue_id"],
+                        consignment_prices[line["issue_id"]],
+                    ),
+                )
         conn.execute("COMMIT")
     except rules_service.ApiError:
         if conn.in_transaction:
@@ -1743,6 +1869,32 @@ def represent_order(
         except (TypeError, ValueError):  # pragma: no cover
             rule_check = None
 
+    consignment_row = conn.execute(
+        "SELECT * FROM consignment_orders WHERE order_no = ?", (order_no,)
+    ).fetchone()
+    consignment_info = None
+    if consignment_row is not None:
+        price_rows = conn.execute(
+            "SELECT issue_id, unit_price_cents FROM consignment_prices "
+            "WHERE order_no = ?",
+            (order_no,),
+        ).fetchall()
+        prices = {
+            price_row["issue_id"]: int(price_row["unit_price_cents"])
+            for price_row in price_rows
+        }
+        consignment_info = {
+            "is_consignment": True,
+            "store_code": consignment_row["store_code"],
+            "store": consignment_row["store_code"],
+            "prices": prices,
+            "unit_price_cents": prices,
+        }
+        # Surface the fixed price on each matching order line too.
+        for line in lines:
+            if line["issue_id"] in prices:
+                line["consignment_unit_price_cents"] = prices[line["issue_id"]]
+
     status = row["status"]
     waybill = row["waybill_no"]
     return {
@@ -1784,6 +1936,8 @@ def represent_order(
             else None
         ),
         "last_carrier_error": row["last_carrier_error"],
+        "consignment": consignment_info,
+        "is_consignment": consignment_info is not None,
         "lines": lines,
         "items": lines,
         "totals": {"lines": len(lines), "quantity": total_qty, "copies": total_qty},

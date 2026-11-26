@@ -520,6 +520,170 @@ python3 -m app.recover --base-url http://127.0.0.1:8000
 `CARRIER_TIMEOUT`、`ORDER_SERVICE_URL`（`python3 -m app.recover` 使用）。
 承运进程另有 `--db/--port/--drop-ship/--drop-cancel` 与 `CARRIER_DB`。
 
+## 寄售订单：从寄售下单到按门店结账（新增）
+
+出版社把刊物放到门店**寄售**：发货不等于卖出，财务只按门店**实际售出的册数**
+结账；已经计价的货因召回退回时，也要能抵扣货款。寄售完全复用现有的下单、库存、
+发货、承运和召回 machinery，只是在订单上多固定一个门店和各期的寄售单价，并新增
+实销、更正、寄售退回和结算四类单据。
+
+新增组件：
+
+```text
+app/consignment_service.py  # 寄售订单内容哈希、实销/更正/退回/结算的事务与并发规则
+app/consignment_api.py      # /api/consignment/... 路由（实销、更正、退回、账单、运单查询）
+demo_consignment.py         # 寄售到结账的一键端到端接口示例（真实 HTTP 承运子进程）
+tests/test_consignment.py   # 寄售行为 + 幂等 + 并发 + 重启持久化测试
+```
+
+### 一键演示
+
+```bash
+python3 demo_consignment.py
+```
+
+脚本启动真实的承运子进程和 Uvicorn 订单服务子进程（各自独立的临时 SQLite），
+自动断言整条链路：寄售下单的门店/单价固定与同号冲突、只有确认发出的寄售货可报
+实销、按运单/期次/批次报售且不能借用份额、部分更正、未售+已售混合退回、召回实物
+验收不冲账且不能绕过运单恒等式、按门店一次结清（含零/负合计）、账单不可改写、
+以及全部业务单号的幂等重放/冲突。看到 `寄售演示完成：所有断言通过 ✅` 即符合约定。
+
+### 数据模型与不变量
+
+- 寄售订单仍是普通 `replenishment_orders`，另在 `consignment_orders` 固定门店、
+  `consignment_prices` 固定**每个期次的寄售单价（正整数分）**。没有这两行的订单
+  永远是普通订单，不会自动变成寄售。门店与单价随订单固定，并被纳入同号重试的
+  内容哈希：同号改门店或改任何单价都返回 `409 order_content_conflict`。
+- 每个运单的每个 `(期次, 批次)`（无批号货 `batch_no IS NULL` 单独计）维护：
+
+  ```text
+  shipped     实际发出量（来自冻结的 shipment_allocations）
+  net_sold    净已售 = 实销册数 - 更正册数 - 已售退回册数
+  recovered   已收回实物 = 仓库召回退回 + 寄售未售退回 + 寄售已售退回
+  reportable  还可报售 = shipped - net_sold - recovered（恒非负）
+  ```
+
+  恒等式 **`net_sold + recovered <= shipped`** 在每次写入的
+  `BEGIN IMMEDIATE` 事务内校验；并发上报、更正、退回或结账都不会突破。
+- 实销单只能报**承运已确认发出**（订单 `shipped`）的寄售运单，精确到门店、运单、
+  期次、批次；运单上不存在的批次/期次直接 `409 batch_not_on_waybill`，无法从别家
+  门店或别的批次借用份额。
+- 更正按**原实销单**部分扣减，只追加更正记录、不覆盖原实销，也不产生实物退回；
+  更正与已售退回共同消耗同一原实销单行的“可冲减册数”，超过即整单拒绝。
+- 寄售退回一笔可同时含：
+  - `kind="unsold"` 未售册数：只减 `reportable`、**不动货款**，退回的货不会重新
+    变成可报售或可订；
+  - `kind="sold"` 已售册数：必须引用同一门店/运单/期次/批次的原实销单号，按该单
+    原单价冲减货款；各行合计必须等于实际退回册数（`total_units`）。
+  - 已售退回在两个桶之间平移一册（`net_sold` 减一、`recovered` 加一），不额外占用
+    物理余量；未售退回才占用 `reportable`。
+- 召回本身**不冲账**。仓库既有的 `POST /api/returns`（只登记实物、不带销售归属）
+  在寄售运单上同样受 `net_sold + recovered <= shipped` 约束，无法绕过寄售校验；
+  它永远不产生结算金额条目。
+- 结算单把一家门店**当时尚未结账**的实销（正）、更正（负）、已售退回（负）行一次
+  冻结成一张不可变账单，金额按各单固定单价计算，允许零或负合计；没有待结项时
+  不出单且结算单号留空可复用。账单生成后不改写，之后发生的更正/退回（即使引用
+  已经结过账的实销）由后续账单体现。
+- 实销、更正、退回、结算各用自己的业务单号；重送原内容不重复入账（幂等重放），
+  换内容报 `409 ..._content_conflict`，任何无效明细都使整笔不入账。
+
+### 接口用法（寄售到结账）
+
+寄售下单（在普通订单内容之外加 `consignment`，单价为正整数分；也支持顶层
+`store_code` + 行内 `unit_price_cents` 的扁平写法）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/orders \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "order_no":"CO-CONS",
+    "region_code":"CN",
+    "consignment": {"store_code":"ST-001", "prices": {"DEMO-W01": 120}},
+    "lines": [{"issue_id":"DEMO-W01", "quantity": 8}]
+  }'
+# 同号同内容重试 -> 200 + X-Idempotent-Replay: true；改门店/单价 -> 409
+```
+
+发货、库存、召回仍走原接口（`POST /api/orders/{no}/ship` 等）；只有
+`shipped` 的寄售运单能报实销：
+
+```bash
+# 实销单：报哪家门店（取自订单）、哪个运单、哪一期哪一批、多少册
+curl -s -X POST http://127.0.0.1:8000/api/consignment/sales \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "sale_no":"SL-1",
+    "waybill_no":"WB...",
+    "lines": [{"issue_id":"DEMO-W01", "batch_no":"B1", "quantity": 5}]
+  }'
+
+# 实销更正：按原实销单部分扣减，不覆盖原记录、无实物退回
+curl -s -X POST http://127.0.0.1:8000/api/consignment/corrections \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "correction_no":"CR-1",
+    "sale_no":"SL-1",
+    "lines": [{"issue_id":"DEMO-W01", "batch_no":"B1", "quantity": 2}]
+  }'
+
+# 寄售退回：一笔单混合未售（不动货款）+ 已售（按原单价冲减货款）
+curl -s -X POST http://127.0.0.1:8000/api/consignment/returns \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "return_no":"RT-1",
+    "waybill_no":"WB...",
+    "total_units": 3,
+    "lines": [
+      {"kind":"unsold","issue_id":"DEMO-W01","batch_no":"B1","quantity": 1},
+      {"kind":"sold",  "issue_id":"DEMO-W01","batch_no":"B1","quantity": 2,
+       "sale_no":"SL-1"}
+    ]
+  }'
+```
+
+按门店结账，以及查询账单/运余量：
+
+```bash
+# 一次结清该门店所有未结账的实销/更正/已售退回
+curl -s -X POST http://127.0.0.1:8000/api/consignment/settlements \
+  -H 'Content-Type: application/json' \
+  -d '{"settlement_no":"ST-1", "store_code":"ST-001"}'
+# 同号同门店重试 -> 原账单；同号换门店 -> 409 settlement_store_conflict
+# 无待结项 -> 200 且 created=false（不出单、单号可复用）
+
+# 待结项预览（金额合计、各类型行数）
+curl -s http://127.0.0.1:8000/api/consignment/stores/ST-001/pending
+
+# 按寄售运单查各期各批净已售、已收回、还可报售
+curl -s http://127.0.0.1:8000/api/consignment/waybills/WB.../status
+curl -s http://127.0.0.1:8000/api/consignment/orders/CO-CONS/waybill-status
+```
+
+账单明细的每项都带 `source_type`（`sale`/`correction`/`sold_return`）、
+来源单号 `source_doc_no`、`order_no`、`waybill_no`、期次/批次、册数、单价和
+带符号金额 `amount_cents`，合计在 `total_amount_cents`（单位：分，可为零或负）。
+
+### 寄售 HTTP 接口速查
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /api/orders`（带 `consignment`） | 下寄售单：固定门店 + 各期正整数分单价，纳入同号内容哈希 |
+| `POST /api/consignment/sales` | 实销单（仅 `shipped` 寄售运单，按期次/批次，幂等/冲突/封顶） |
+| `GET /api/consignment/sales`、`/api/consignment/sales/{sale_no}` | 实销列表/详情（可按门店、运单、订单过滤） |
+| `POST /api/consignment/corrections` | 按原实销单的部分更正（追加不覆盖、无实物退回） |
+| `GET /api/consignment/corrections`、`/api/consignment/corrections/{no}` | 更正列表/详情 |
+| `POST /api/consignment/returns` | 寄售退回：未售 + 已售混合，已售按原单价冲账 |
+| `GET /api/consignment/returns`、`/api/consignment/returns/{return_no}` | 寄售退回列表/详情 |
+| `POST /api/consignment/settlements`（`/bills`） | 按门店一次结清；无待结项不出单，账单不可变 |
+| `GET /api/consignment/settlements`、`/api/consignment/settlements/{no}` | 账单列表/详情（含来源单号、册数、每项金额、合计） |
+| `GET /api/consignment/stores/{store_code}/pending` | 门店待结项预览 |
+| `GET /api/consignment/waybills/{waybill_no}/status` | 按运单查各期各批净已售/已收回/可报售 |
+| `GET /api/consignment/orders/{order_no}/waybill-status` | 同上，按订单号查 |
+
+> 普通订单及其召回退回（`POST /api/returns`）的原用法保持不变；寄售表通过
+> `init_db` 的 `CREATE TABLE IF NOT EXISTS` 在旧库上原地建立，历史订单不补猜
+> 门店或单价。
+
 ## 测试
 
 ```bash
@@ -543,10 +707,19 @@ python3 -m pytest -q
 退回分次/幂等/异内容冲突/累计封顶、退回不回补可订、旧库原地迁移且不补猜批次、
 召回与承运收尾/新下单并发时账目一致。
 
+寄售相关测试（`tests/test_consignment.py`）另覆盖：寄售单门店/单价固定与同号
+冲突、普通订单不变成寄售、只有确认发出的寄售货可报实销、不能借用别家门店或
+别的批次份额、无批号货单独计、更正与已售退回共享原实销单可冲减预算、未售退回
+不动货款且不回补可订、已售退回按原单价冲账、召回实物入口受同一运单恒等式约束、
+结算单幂等/换门店冲突/零与负合计/账单不可变/后续账单承接新事项、按运单查询
+净已售/已收回/可报售，以及并发报售、并发同号实销、并发结账和更正/退回混战下
+恒等式始终成立、同一项绝不结两次。
+
 ```bash
-python3 -m pytest -q          # 原 15 个规则测试 + 订单/召回/承运测试
+python3 -m pytest -q          # 规则 + 订单/召回/承运 + 寄售测试
 python3 demo_orders.py        # 含真实进程重启的端到端演示
 python3 demo_recall.py        # 同期两批只召回一批：追缴/继续发货/退回
+python3 demo_consignment.py   # 寄售下单 → 实销/更正/退回 → 按门店结账
 python3 example.py            # 原规则双客户端/重启/冲突演示，保持不变
 ```
 
@@ -554,17 +727,20 @@ python3 example.py            # 原规则双客户端/重启/冲突演示，保�
 
 ```text
 app/
-  database.py        # SQLite schema、连接、种子数据（含批次/召回/退回/承运裁决表）
-  models.py          # Pydantic 请求模型
-  service.py         # 规则、快照、字段级冲突与事务（未改原接口行为）
-  main.py            # FastAPI 路由和错误响应（include 订单路由）
-  orders_service.py  # 补货订单、库存、发货/撤单裁决、批次召回、退回、恢复
-  orders_api.py      # 订单/库存/召回/退回/恢复 HTTP 路由与兼容别名
-  carrier_client.py  # HTTP 承运网关 + 内嵌承运
-  recover.py         # python3 -m app.recover 命令行恢复入口
-carrier_server.py    # 可独立运行的标准库 HTTP 模拟承运服务
-example.py           # 原规则示例
-demo_orders.py       # 补货订单 + 断响应 + 重启恢复端到端演示
-demo_recall.py       # 同期两批只召回一批：追缴/继续发货/退回演示
-tests/               # 行为测试（规则 + 订单/召回并发 + 承运集成）
+  database.py            # SQLite schema、连接、种子数据（含批次/召回/退回/承运/寄售表）
+  models.py              # Pydantic 请求模型
+  service.py             # 规则、快照、字段级冲突与事务（未改原接口行为）
+  main.py                # FastAPI 路由和错误响应（include 订单与寄售路由）
+  orders_service.py      # 补货订单、库存、发货/撤单裁决、批次召回、退回、恢复
+  orders_api.py          # 订单/库存/召回/退回/恢复 HTTP 路由与兼容别名
+  consignment_service.py # 寄售内容哈希、实销/更正/寄售退回/结算的事务与并发规则
+  consignment_api.py     # 寄售实销/更正/退回/账单/运单查询 HTTP 路由
+  carrier_client.py      # HTTP 承运网关 + 内嵌承运
+  recover.py             # python3 -m app.recover 命令行恢复入口
+carrier_server.py        # 可独立运行的标准库 HTTP 模拟承运服务
+example.py               # 原规则示例
+demo_orders.py           # 补货订单 + 断响应 + 重启恢复端到端演示
+demo_recall.py           # 同期两批只召回一批：追缴/继续发货/退回演示
+demo_consignment.py      # 寄售下单 → 实销/更正/退回 → 按门店结账端到端示例
+tests/                   # 行为测试（规则 + 订单/召回并发 + 承运集成 + 寄售）
 ```
