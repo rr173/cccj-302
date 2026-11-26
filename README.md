@@ -203,12 +203,13 @@ GET /api/channel/publications/demo/rules
 
 ```text
 carrier_server.py        # 仅用标准库的独立 HTTP 模拟承运服务（SQLite 持久化、可注入“响应丢失”）
-app/orders_service.py    # 订单/库存/发货/撤单/恢复的事务与并发规则
-app/orders_api.py        # /api/orders、/api/issues、/api/admin/recover 等路由
+app/orders_service.py    # 订单/库存/发货/撤单/恢复/按批次召回/退回的事务与并发规则
+app/orders_api.py        # /api/orders、/api/issues、/api/recalls、/api/returns 等路由
 app/carrier_client.py    # HTTP 承运网关 + 零配置内嵌承运（未设 CARRIER_BASE_URL 时）
 app/recover.py           # python3 -m app.recover 命令行恢复入口
 demo_orders.py           # 一键端到端演示（含承运确认后断响应、重启订单服务、恢复收尾）
-tests/test_orders.py     # 订单行为 + 并发 + 真实 HTTP 承运故障恢复测试
+demo_recall.py           # 一键演示：同一期两批货只召回其中一批（追缴/可发/退回）
+tests/test_orders.py     # 订单/召回行为 + 并发 + 真实 HTTP 承运故障恢复测试
 ```
 
 ### 一键本地演示（推荐先跑）
@@ -231,6 +232,124 @@ python3 demo_orders.py
 - 承运先确认取消（响应再丢失）时，恢复后才释放预留。
 
 看到 `演示完成：所有断言通过 ✅` 即全部符合预期。
+
+### 按印刷批次召回 + 仓库退回（新增）
+
+出版社发现同一期刊物里只有一批印错时，可以**按期次 + 批号**召回这一批，而同一期的
+其他批次继续正常发货。
+
+```bash
+python3 demo_recall.py    # 同一期 B1=10、B2=5，只召回 B1 的完整演示
+```
+
+演示会断言：
+
+- 同一期可分两批入库（`B1`、`B2`），也可继续无批号入库（旧仓库兼容）；
+- **只召回 `B1` 时**：未锁定给已受理发货的 4 册立即进入隔离，`available` 只含健康库存；
+  同期的 `B2` 仍可下单/发货；
+- 已预留订单**不撤单**：健康库存够整单且原发行规则通过 → 正常发货（只用 `B2`）；
+  健康库存不够 → `409 ship_blocked_by_recall`，预留保留等待补货或撤单；
+- 已受理但承运结果未定的订单**不报成已发/可用**，`waybill_no` 仍为空；
+  恢复后按实际批次 `B1` 追缴，唯一运单不变；
+- 召回详情区分库内隔离册数、结果未定订单/册数、已发运单及应追缴/已退回册数；
+- 退回单可分次登记，同号同内容重试不重复入账、异内容 `409`、
+  累计超过该运单发出的召回批次数量 `409`；退回不重新变为可订、不抹掉原发货记录。
+
+#### 数据模型与不变量
+
+- `issue_batches(issue_id, batch_no)` 记录每个印批的入库册数与隔离册数；
+  **不填批号的入库是无批号库存**（`batch_no IS NULL`），旧库照常可用。
+- `issues.quarantined_units` 是该期全部隔离册数；对每期：
+  `available = total - reserved - shipped - quarantined`（`available` 下限为 0，
+  差额用 `uncovered_reserved_units` 报告被召回波及、健康库存已不够覆盖的预留需求）。
+- `shipment_allocations` 在**首次受理发货**时冻结装箱：每行可跨多个批次，
+  之后无论承运结果未明、重试恢复还是重启，**批次和册数都不会被改写**；
+  `recalled` 标记按当前召回表计算，因此召回发生在受理之后也能看出来。
+- `shipments` 保存已确认发出的运单与订单对应关系；`stock_movements` 的
+  `idem_key` 仍保证每次动账恰好一次。
+- 已受理发货的订单永远由**原承运结果**裁决：结果未知时既不报已发也不释放；
+  确认取消后其中被召回的册数进入隔离；确认已发后按实际批次追缴，不重发、不换批。
+- 召回按 `(issue_id, batch_no)` **幂等**，重复发起返回同一次召回（`200` + 同 `recall_id`）。
+- 旧数据库在 `init_db` 时**原地迁移**：只补 `quarantined_units` / `batch_no` /
+  `delta_quarantined` 列，历史已受理或已发的订单**不补猜批次**。
+
+#### 接口用法
+
+同一期分两批入库（`batch_no` 可选；不填即无批号库存）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/issues/DEMO-W01/stock-in \
+  -H 'Content-Type: application/json' -d '{"amount":10,"batch_no":"B1"}'
+curl -s -X POST http://127.0.0.1:8000/api/issues/DEMO-W01/stock-in \
+  -H 'Content-Type: application/json' -d '{"amount":5,"batch_no":"B2"}'
+curl -s http://127.0.0.1:8000/api/issues/DEMO-W01/batches
+```
+
+发起召回（可按期次路径或统一入口；同一批重复发起返回同一次召回）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/recalls \
+  -H 'Content-Type: application/json' \
+  -d '{"issue_id":"DEMO-W01","batch_no":"B1","reason":"印刷批次错误"}'
+
+# 等价写法
+curl -s -X POST http://127.0.0.1:8000/api/issues/DEMO-W01/recalls \
+  -H 'Content-Type: application/json' -d '{"batch_no":"B1"}'
+```
+
+查询召回详情（区分隔离 / 结果未定订单 / 已发运单追缴与退回）：
+
+```bash
+curl -s http://127.0.0.1:8000/api/recalls            # 列表（?issue_id=&batch_no=）
+curl -s http://127.0.0.1:8000/api/recalls/1          # 单次召回详情
+```
+
+详情结构（节选）：
+
+```json
+{
+  "recall_id": 1,
+  "issue_id": "DEMO-W01",
+  "batch_no": "B1",
+  "quarantined_units": 4,
+  "affected_pending_orders": [
+    {"order_no": "PO-PENDING", "status": "accepted",
+     "quantity": 2, "carrier_result": "undetermined", "recalled_units": 2}
+  ],
+  "shipped_waybills": [
+    {"order_no": "PO-SHIP", "waybill_no": "WB...", "status": "shipped",
+     "recalled_units": 4, "units_to_recover": 4,
+     "returned_units": 4, "outstanding_units": 0}
+  ],
+  "shipped_recalled_units": 6,
+  "returned_units": 4,
+  "outstanding_units": 2
+}
+```
+
+仓库按运单登记退回（`return_no` 由仓库/客服指定，可分次）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/returns \
+  -H 'Content-Type: application/json' \
+  -d '{"return_no":"RET-1","recall_id":1,"waybill_no":"WB...","lines":[{"quantity":3}]}'
+
+# 也可用 order_no 代替运单号；单行可写 {"quantity":2}
+# 同号同内容重试 -> 200 replayed=true；异内容 -> 409 return_content_conflict
+# 累计超过该运单发出的召回批次数量 -> 409 return_exceeds_shipped
+```
+
+`POST /api/returns` 返回 `201` 首次入账、`200` 幂等重放；退回册数只记录在
+`return_lines` / `shipment_allocations.returned_units`，**不会**回补 `available`，
+原 `shipped` 与运单记录保持不变。
+
+#### 召回相关并发约定
+
+- 召回与受理发货、承运收尾、退回登记都在 `BEGIN IMMEDIATE` 事务内完成，
+  隔离册数 = 该批总册数 - 已锁定给已受理/已发运单的册数，不会与动账互相矛盾。
+- 召回与新订单并发时，新订单只可能拿到健康库存；隔离库存对任何地区的新单都不可见。
+- 同一批重复并发召回只落一行（`UNIQUE(issue_id, batch_no)`），重复调用返回同一 `recall_id`。
+- 承运结果未定时召回只统计“结果未定订单/册数”，不改变运单或库存已发账。
 
 ### 手动操作说明（两个终端 + curl）
 
@@ -317,11 +436,13 @@ python3 -m app.recover --base-url http://127.0.0.1:8000
 
 ### 订单状态与库存恒等式
 
-每期库存三个账：`total_units`（累计补录）、`reserved_units`（预留中）、
-`shipped_units`（最终已发），恒有：
+每期库存四个账：`total_units`（累计补录）、`reserved_units`（预留中）、
+`shipped_units`（最终已发）、`quarantined_units`（召回隔离），恒有：
 
 ```text
-可订 available = total_units - reserved_units - shipped_units   （且四者均非负）
+可订 available = total_units - reserved_units - shipped_units - quarantined_units
+                     （available 下限为 0；被召回波及的预留需求另见
+                      uncovered_reserved_units，四账本身均非负）
 ```
 
 订单状态机：
@@ -331,8 +452,9 @@ python3 -m app.recover --base-url http://127.0.0.1:8000
                             │
                             ▼
                         reserved
-              直接撤单 ┌────┴────┐ 首次发货复检通过并受理
+              直接撤单 ┌────┴────┐ 首次发货复检通过并冻结装箱批次
           (cancel_kind=direct)   │ （复检失败 -> 409 ship_blocked_by_rules，仍 reserved）
+                            │   │ （健康批次不足 -> 409 ship_blocked_by_recall，仍 reserved）
                             ▼
                         accepted         承运结果未明（超时/断响应/查无结果）
                        ╱        ╲         → 停留在此，预留保留，返回 202
@@ -340,8 +462,9 @@ python3 -m app.recover --base-url http://127.0.0.1:8000
                      ╲        ╱
                       ▼      ▼
                   shipped  canceled (cancel_kind=carrier)
-                  reserved→shipped      reserved 释放（可订恢复）
-                  唯一 waybill_no
+                  reserved→shipped      reserved 释放；被召回批次转入隔离
+                  唯一 waybill_no        不再报 shipped/available
+                  冻结的实际批次可追缴
 ```
 
 约定：
@@ -376,12 +499,16 @@ python3 -m app.recover --base-url http://127.0.0.1:8000
 | `POST /api/issues`（`/api/warehouse/issues`） | 建立期次 `{id, publication_id, label}` |
 | `GET /api/issues`（`/api/inventory`、`/api/stock` 等） | 各期可订/预留/已发/累计 |
 | `GET /api/issues/{id}`、`GET /api/issues/{id}/availability?region=CN` | 单期库存（可带地区发行判定） |
-| `POST /api/issues/{id}/stock-in` | 仓库补录库存 `{amount}`，支持 `Idempotency-Key` |
+| `POST /api/issues/{id}/stock-in` | 仓库补录库存 `{amount, batch_no?}`，支持 `Idempotency-Key` |
 | `POST /api/warehouse/stock-in` | 同上，期次号放在 body |
+| `GET /api/issues/{id}/batches` | 按期次的批次明细（含无批号库存行 `batch_no: null`） |
+| `POST /api/recalls`、`POST /api/issues/{id}/recalls` | 按期次+批号召回；同批重复返回同一次召回 |
+| `GET /api/recalls`、`GET /api/recalls/{recall_id}` | 召回列表 / 召回详情（隔离、结果未定、已发追缴与退回） |
+| `POST /api/returns`、`GET /api/returns` | 仓库按召回+运单登记退回（可分次、幂等、封顶） |
 | `GET /api/warehouse/movements` | 库存流水（恰好一次动账的审计记录） |
 | `POST /api/orders`、`PUT /api/orders/{order_no}` | 下单/幂等重放 |
-| `GET /api/orders/{order_no}`、`GET /api/orders` | 订单详情（含每行与各期三量）/列表 |
-| `POST /api/orders/{no}/ship`（`/dispatch`、`/deliver`） | 首次复检 + 受理发货；不确定时 `202` |
+| `GET /api/orders/{order_no}`、`GET /api/orders` | 订单详情（含每行、冻结批次与各期四量）/列表 |
+| `POST /api/orders/{no}/ship`（`/dispatch`、`/deliver`） | 首次复检 + 冻结装箱 + 受理发货；不确定时 `202`，召回后健康不足 `409 ship_blocked_by_recall` |
 | `POST /api/orders/{no}/cancel` | 直接撤单或请求承运取消 |
 | `POST /api/orders/{no}/recover`（`/reconcile`） | 单订单主动恢复 |
 | `POST /api/admin/recover`（`/api/recover`、`/api/recovery`） | 扫描全部 `accepted` 订单收尾 |
@@ -410,9 +537,16 @@ python3 -m pytest -q
 并发超卖恰好一单成功、并发同单号提交只预留一次、10 轮 ship/cancel 混战下
 库存绝无半套结果，以及真实 HTTP 承运“确认后断响应” + 6 线程并发恢复只动账一次。
 
+按批次召回相关测试另覆盖：分批入库与无批号兼容、召回只隔离未锁定库存、
+同批重复召回返回同一次、预留订单用健康批次凑整单发货 / 健康不足保留预留、
+承运结果未定不报已发、恢复后按实际批次追缴、承运取消后被召回册数转入隔离、
+退回分次/幂等/异内容冲突/累计封顶、退回不回补可订、旧库原地迁移且不补猜批次、
+召回与承运收尾/新下单并发时账目一致。
+
 ```bash
-python3 -m pytest -q          # 原 15 个规则测试 + 订单/承运测试
+python3 -m pytest -q          # 原 15 个规则测试 + 订单/召回/承运测试
 python3 demo_orders.py        # 含真实进程重启的端到端演示
+python3 demo_recall.py        # 同期两批只召回一批：追缴/继续发货/退回
 python3 example.py            # 原规则双客户端/重启/冲突演示，保持不变
 ```
 
@@ -420,16 +554,17 @@ python3 example.py            # 原规则双客户端/重启/冲突演示，保�
 
 ```text
 app/
-  database.py        # SQLite schema、连接、种子数据（含订单/库存/承运裁决新表）
+  database.py        # SQLite schema、连接、种子数据（含批次/召回/退回/承运裁决表）
   models.py          # Pydantic 请求模型
   service.py         # 规则、快照、字段级冲突与事务（未改原接口行为）
   main.py            # FastAPI 路由和错误响应（include 订单路由）
-  orders_service.py  # 补货订单、库存、发货/撤单裁决、恢复
-  orders_api.py      # 订单/库存/恢复 HTTP 路由与兼容别名
+  orders_service.py  # 补货订单、库存、发货/撤单裁决、批次召回、退回、恢复
+  orders_api.py      # 订单/库存/召回/退回/恢复 HTTP 路由与兼容别名
   carrier_client.py  # HTTP 承运网关 + 内嵌承运
   recover.py         # python3 -m app.recover 命令行恢复入口
 carrier_server.py    # 可独立运行的标准库 HTTP 模拟承运服务
 example.py           # 原规则示例
 demo_orders.py       # 补货订单 + 断响应 + 重启恢复端到端演示
-tests/               # 行为测试（规则 + 订单并发/承运集成）
+demo_recall.py       # 同期两批只召回一批：追缴/继续发货/退回演示
+tests/               # 行为测试（规则 + 订单/召回并发 + 承运集成）
 ```

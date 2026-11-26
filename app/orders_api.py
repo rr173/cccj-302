@@ -41,6 +41,14 @@ def issue_envelope(rep: dict[str, Any]) -> dict[str, Any]:
     return {**rep, "issue": rep, "data": rep}
 
 
+def recall_envelope(rep: dict[str, Any]) -> dict[str, Any]:
+    return {**rep, "recall": rep, "data": rep}
+
+
+def return_envelope(rep: dict[str, Any]) -> dict[str, Any]:
+    return {**rep, "return": rep, "data": rep}
+
+
 def normalize_order_payload(
     body: dict[str, Any], path_order_no: str | None = None
 ) -> tuple[str, str, list[dict[str, Any]]]:
@@ -159,10 +167,16 @@ def get_availability(
         "reserved_units": rep["reserved_units"],
         "shipped": rep["shipped"],
         "shipped_units": rep["shipped_units"],
+        "quarantined": rep["quarantined"],
+        "quarantined_units": rep["quarantined_units"],
+        "uncovered_reserved_units": rep["uncovered_reserved_units"],
         "total": rep["total"],
         "region_code": code,
         "distribution_allowed": allowed,
-        "can_order": True if allowed is None else bool(allowed),
+        # Recalled copies are already excluded from `available`, so a
+        # quarantined batch can never be ordered by anyone.
+        "can_order": (True if allowed is None else bool(allowed))
+        and rep["available"] > 0,
         "orderable_quantity": rep["available"]
         if allowed is None or allowed
         else 0,
@@ -198,8 +212,9 @@ def stock_in_issue(
         payload, "publication_id", "publicationId", "publication", "pub_id"
     )
     label = svc.first_key(payload, "label", "name", "issue_label", "issue_number")
+    batch_no = svc.first_key(payload, "batch_no", "batchNo", "batch", "print_batch")
     rep, replayed = svc.stock_in(
-        db, issue_id, amount, key, note, publication_id, label
+        db, issue_id, amount, key, note, publication_id, label, batch_no
     )
     return {**issue_envelope(rep), "replayed": replayed}
 
@@ -209,6 +224,119 @@ def stock_in_issue(
 def list_movements(db: DbConn, limit: int = Query(default=200, le=1000)) -> dict[str, Any]:
     movements = svc.list_movements(db, limit=limit)
     return {"movements": movements, "items": movements, "count": len(movements)}
+
+
+@router.get("/api/issues/{issue_id}/batches")
+@router.get("/api/warehouse/issues/{issue_id}/batches")
+def list_issue_batches(issue_id: str, db: DbConn) -> dict[str, Any]:
+    return svc.list_batches(db, issue_id)
+
+
+# ---------------------------------------------------------------------------
+# Print-batch recalls
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/recalls", status_code=201)
+@router.post("/api/warehouse/recalls", status_code=201)
+def create_recall(
+    body: dict[str, Any], response: Response, db: DbConn
+) -> dict[str, Any]:
+    issue_id = svc.first_key(body, "issue_id", "issueId", "issue", "issue_code")
+    batch_no = svc.first_key(body, "batch_no", "batchNo", "batch", "print_batch")
+    reason = svc.first_key(body, "reason", "note", "memo")
+    if issue_id is None:
+        raise svc.OrderError(422, "invalid_issue_id", "issue_id is required")
+    rep, created = svc.create_recall(db, str(issue_id), batch_no, reason)
+    # Repeating the same recall returns the same recall (200, not a new row).
+    response.status_code = 201 if created else 200
+    response.headers["X-Recall-Created"] = "true" if created else "false"
+    response.headers["X-Idempotent-Replay"] = "false" if created else "true"
+    return recall_envelope(rep)
+
+
+@router.get("/api/recalls")
+@router.get("/api/warehouse/recalls")
+def list_recalls(
+    db: DbConn,
+    issue_id: str | None = Query(default=None),
+    batch_no: str | None = Query(default=None),
+) -> dict[str, Any]:
+    recalls = svc.list_recalls(db, issue_id=issue_id, batch_no=batch_no)
+    return {"recalls": recalls, "items": recalls, "count": len(recalls)}
+
+
+@router.get("/api/recalls/{recall_id}")
+@router.get("/api/warehouse/recalls/{recall_id}")
+def get_recall(recall_id: int, db: DbConn) -> dict[str, Any]:
+    return recall_envelope(svc.get_recall(db, recall_id))
+
+
+@router.post("/api/issues/{issue_id}/recalls", status_code=201)
+@router.post("/api/warehouse/issues/{issue_id}/recalls", status_code=201)
+def create_issue_recall(
+    issue_id: str,
+    body: dict[str, Any],
+    response: Response,
+    db: DbConn,
+) -> dict[str, Any]:
+    batch_no = svc.first_key(body, "batch_no", "batchNo", "batch", "print_batch")
+    reason = svc.first_key(body, "reason", "note", "memo")
+    rep, created = svc.create_recall(db, issue_id, batch_no, reason)
+    response.status_code = 201 if created else 200
+    response.headers["X-Recall-Created"] = "true" if created else "false"
+    return recall_envelope(rep)
+
+
+# ---------------------------------------------------------------------------
+# Warehouse returns (退回单) against a recall + waybill
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/returns", status_code=201)
+@router.post("/api/warehouse/returns", status_code=201)
+def record_return(
+    body: dict[str, Any], response: Response, db: DbConn
+) -> dict[str, Any]:
+    return_no = svc.first_key(
+        body, "return_no", "returnNo", "return_id", "id", "receipt_no"
+    )
+    recall_id = svc.first_key(body, "recall_id", "recallId", "recall")
+    waybill_no = svc.first_key(
+        body, "waybill_no", "waybill", "tracking_no", "tracking_number"
+    )
+    order_no = svc.first_key(body, "order_no", "orderNo", "order_id", "orderId")
+    lines = svc.first_key(body, "lines", "items", "entries")
+    quantity = svc.first_key(body, "quantity", "qty", "copies", "count", "amount", "units")
+    if recall_id is None:
+        raise svc.OrderError(422, "invalid_recall_id", "recall_id is required")
+    try:
+        recall_id_value = int(recall_id)
+    except (TypeError, ValueError):
+        raise svc.OrderError(422, "invalid_recall_id", "recall_id must be an integer")
+    rep, replayed = svc.record_return(
+        db,
+        return_no,
+        recall_id_value,
+        waybill_no=str(waybill_no) if waybill_no is not None else None,
+        order_no=str(order_no) if order_no is not None else None,
+        raw_lines=lines,
+        quantity=quantity,
+    )
+    response.status_code = 200 if replayed else 201
+    response.headers["X-Idempotent-Replay"] = "true" if replayed else "false"
+    return {**return_envelope(rep), "replayed": replayed}
+
+
+@router.get("/api/returns")
+@router.get("/api/warehouse/returns")
+def list_returns(
+    db: DbConn,
+    recall_id: int | None = Query(default=None),
+    order_no: str | None = Query(default=None),
+) -> dict[str, Any]:
+    returns = svc.list_returns(db, recall_id=recall_id, order_no=order_no)
+    return {"returns": returns, "items": returns, "count": len(returns)}
 
 
 @router.post("/api/warehouse/stock-in")
@@ -238,8 +366,9 @@ def stock_in_with_issue_in_body(
         body, "publication_id", "publicationId", "publication", "pub_id"
     )
     label = svc.first_key(body, "label", "name", "issue_label", "issue_number")
+    batch_no = svc.first_key(body, "batch_no", "batchNo", "batch", "print_batch")
     rep, replayed = svc.stock_in(
-        db, str(issue_id), amount, key, note, publication_id, label
+        db, str(issue_id), amount, key, note, publication_id, label, batch_no
     )
     return {**issue_envelope(rep), "replayed": replayed}
 

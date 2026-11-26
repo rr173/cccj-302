@@ -35,6 +35,8 @@ from .database import now_iso
 
 ORDER_NO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 ISSUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+BATCH_NO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/+\-]{0,127}$")
+RETURN_NO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 STATUS_RESERVED = "reserved"
 STATUS_ACCEPTED = "accepted"
@@ -82,6 +84,36 @@ def clean_issue_id(issue_id: str | None) -> str:
             422,
             "invalid_issue_id",
             "issue_id must be 1-128 chars: letters, digits, '_', '.', ':' or '-'",
+        )
+    return value
+
+
+def clean_batch_no(batch_no: str | None) -> str | None:
+    """Normalize an optional print-batch number (None/blank == unbatched)."""
+    if batch_no is None:
+        return None
+    value = str(batch_no).strip()
+    if not value:
+        return None
+    if not BATCH_NO_RE.fullmatch(value):
+        raise OrderError(
+            422,
+            "invalid_batch_no",
+            "batch_no must be 1-128 chars: letters, digits, '_', '.', ':', "
+            "'/', '+' or '-' starting with a letter or digit",
+        )
+    return value
+
+
+def clean_return_no(return_no: str | None) -> str:
+    if return_no is None or not str(return_no).strip():
+        raise OrderError(422, "invalid_return_no", "return_no is required")
+    value = str(return_no).strip()
+    if not RETURN_NO_RE.fullmatch(value):
+        raise OrderError(
+            422,
+            "invalid_return_no",
+            "return_no must be 1-128 chars: letters, digits, '_', '.', ':' or '-'",
         )
     return value
 
@@ -193,7 +225,14 @@ def _issue_dict(row: sqlite3.Row) -> dict[str, Any]:
     total = int(row["total_units"])
     reserved = int(row["reserved_units"])
     shipped = int(row["shipped_units"])
-    available = total - reserved - shipped
+    quarantined = int(row["quarantined_units"])
+    # Healthy orderable stock.  Existing reservations are deducted first and
+    # can never be taken by new orders.  A recall can leave reservations
+    # uncovered; the orderable count is then 0 (never negative) and the
+    # uncovered demand is reported separately.
+    raw_available = total - reserved - shipped - quarantined
+    available = max(0, raw_available)
+    uncovered = max(0, -raw_available)
     return {
         "issue_id": row["id"],
         "id": row["id"],
@@ -214,21 +253,941 @@ def _issue_dict(row: sqlite3.Row) -> dict[str, Any]:
         "shipped_units": shipped,
         "shipped_quantity": shipped,
         "shipped_qty": shipped,
+        "quarantined": quarantined,
+        "quarantined_units": quarantined,
+        "recalled": quarantined,
+        # available is the *healthy* orderable stock: recalled copies are
+        # removed immediately and can never be used for new orders or later
+        # shipments.
         "available": available,
         "available_units": available,
         "available_quantity": available,
         "available_qty": available,
         "orderable": available,
         "orderable_quantity": available,
+        # Reservation demand that healthy stock can no longer cover (e.g. a
+        # recall hit reserved orders).  It is kept reserved, not canceled.
+        "uncovered_reserved_units": uncovered,
+        "reservation_shortfall": uncovered,
         "inventory": {
             "total": total,
             "available": available,
             "reserved": reserved,
             "shipped": shipped,
+            "quarantined": quarantined,
         },
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def batch_representation(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any]:
+    """Physical batch breakdown of one issue (unbatched stock uses key None)."""
+    rows = conn.execute(
+        """
+        SELECT batch_no, total_units, quarantined_units
+        FROM issue_batches
+        WHERE issue_id = ?
+        ORDER BY batch_no
+        """,
+        (issue_id,),
+    ).fetchall()
+    batches: list[dict[str, Any]] = []
+    batched_total = 0
+    for row in rows:
+        batched_total += int(row["total_units"])
+        batches.append(
+            {
+                "batch_no": row["batch_no"],
+                "total": int(row["total_units"]),
+                "quarantined": int(row["quarantined_units"]),
+            }
+        )
+    issue = conn.execute(
+        "SELECT total_units FROM issues WHERE id = ?", (issue_id,)
+    ).fetchone()
+    if issue is None:
+        raise rules_service.NotFoundError("issue")
+    unbatched_total = int(issue["total_units"]) - batched_total
+    batches.insert(
+        0,
+        {"batch_no": None, "total": unbatched_total, "quarantined": 0},
+    )
+    return {
+        "issue_id": issue_id,
+        "batches": batches,
+        "items": batches,
+    }
+
+
+def list_batches(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any]:
+    return batch_representation(conn, issue_id)
+
+
+def _committed_by_batch(
+    conn: sqlite3.Connection, issue_id: str
+) -> dict[Any, int]:
+    """Copies already physically committed to accepted/shipped orders, by batch.
+
+    Shipped allocations are counted by ``shipped_units``; an accepted order's
+    allocation rows are fully committed (its shipment is in flight).  Canceled
+    orders' rows are deleted at settlement.
+    """
+    rows = conn.execute(
+        """
+        SELECT sa.batch_no,
+               SUM(sa.shipped_units
+                   + CASE WHEN o.status = 'accepted' THEN sa.quantity ELSE 0 END)
+                   AS qty
+        FROM shipment_allocations sa
+        JOIN replenishment_orders o ON o.order_no = sa.order_no
+        WHERE sa.issue_id = ? AND o.status IN ('accepted', 'shipped')
+        GROUP BY sa.batch_no
+        """,
+        (issue_id,),
+    ).fetchall()
+    by_batch: dict[Any, int] = {}
+    for row in rows:
+        by_batch[row["batch_no"]] = int(row["qty"])
+    return by_batch
+
+
+def _unattributed_committed(
+    conn: sqlite3.Connection, issue_id: str
+) -> tuple[int, int]:
+    """(all, shipped) copies of accepted/shipped orders with no allocations.
+
+    Old databases have orders that were accepted or shipped before batch
+    tracking existed.  Their batch is unknown and never guessed, so their
+    copies are charged to unbatched stock.
+    """
+    rows = conn.execute(
+        """
+        SELECT o.status, ol.quantity
+        FROM order_lines ol
+        JOIN replenishment_orders o ON o.order_no = ol.order_no
+        WHERE ol.issue_id = ? AND o.status IN ('accepted', 'shipped')
+          AND NOT EXISTS (
+              SELECT 1 FROM shipment_allocations sa
+              WHERE sa.order_no = ol.order_no AND sa.issue_id = ol.issue_id
+          )
+        """,
+        (issue_id,),
+    ).fetchall()
+    total = sum(int(row["quantity"]) for row in rows)
+    shipped = sum(
+        int(row["quantity"]) for row in rows if row["status"] == "shipped"
+    )
+    return total, shipped
+
+
+def _batch_free_stock(
+    conn: sqlite3.Connection,
+    issue_row: sqlite3.Row,
+    batch_no: str | None,
+    committed_by_batch: dict[Any, int],
+) -> int:
+    if batch_no is None:
+        batched_total = conn.execute(
+            "SELECT COALESCE(SUM(total_units), 0) AS total FROM issue_batches "
+            "WHERE issue_id = ?",
+            (issue_row["id"],),
+        ).fetchone()["total"]
+        total = int(issue_row["total_units"]) - int(batched_total)
+        quarantined = 0
+        # Copies of legacy accepted/shipped orders have no batch and are never
+        # guessed into one; they consume unbatched physical stock.
+        extra_committed = _unattributed_committed(conn, issue_row["id"])[0]
+    else:
+        row = conn.execute(
+            "SELECT total_units, quarantined_units FROM issue_batches "
+            "WHERE issue_id = ? AND batch_no = ?",
+            (issue_row["id"], batch_no),
+        ).fetchone()
+        if row is None:
+            return 0
+        total = int(row["total_units"])
+        quarantined = int(row["quarantined_units"])
+        extra_committed = 0
+    return (
+        total
+        - quarantined
+        - int(committed_by_batch.get(batch_no, 0))
+        - extra_committed
+    )
+
+
+def _recall_for_batch(
+    conn: sqlite3.Connection, issue_id: str, batch_no: str | None
+) -> sqlite3.Row | None:
+    if batch_no is None:
+        return None
+    return conn.execute(
+        "SELECT * FROM recalls WHERE issue_id = ? AND batch_no = ?",
+        (issue_id, batch_no),
+    ).fetchone()
+
+
+def _accepted_commit_units(conn: sqlite3.Connection, issue_id: str) -> int:
+    """Healthy copies locked by accepted (not yet settled) shipments.
+
+    Includes allocations frozen at acceptance plus legacy accepted orders
+    that predate batch tracking.  Shipped copies are tracked separately in
+    ``issues.shipped_units``.
+    """
+    accepted_alloc = conn.execute(
+        """
+        SELECT COALESCE(SUM(sa.quantity), 0) q
+        FROM shipment_allocations sa
+        JOIN replenishment_orders o ON o.order_no = sa.order_no
+        WHERE sa.issue_id = ? AND o.status = 'accepted'
+        """,
+        (issue_id,),
+    ).fetchone()["q"]
+    legacy_total, legacy_shipped = _unattributed_committed(conn, issue_id)
+    legacy_accepted = legacy_total - legacy_shipped
+    return int(accepted_alloc) + legacy_accepted
+
+
+def _healthy_free_stock(conn: sqlite3.Connection, issue_row: sqlite3.Row) -> int:
+    """Healthy physical stock not yet committed to accepted/shipped shipments.
+
+    Reservations are not batch-specific and are honored in request order:
+    each first-acceptance claims the healthy stock it needs, and any order
+    that cannot be covered by what remains is blocked (reservation kept).
+    New *orders* are separately gated by ``available`` which subtracts all
+    reservations, so they can never take reserved demand.
+    """
+    return (
+        int(issue_row["total_units"])
+        - int(issue_row["quarantined_units"])
+        - int(issue_row["shipped_units"])
+        - _accepted_commit_units(conn, issue_row["id"])
+    )
+
+
+def _allocate_healthy_batches(
+    conn: sqlite3.Connection,
+    order_no: str,
+    issue_row: sqlite3.Row,
+    quantity: int,
+    ts: str,
+) -> list[tuple[str | None, int, int | None]]:
+    """Freeze the packing for one accepted order line.
+
+    Returns ``(batch_no, quantity, recall_id)`` rows.  Recalled batches are
+    never allocated; unbatched (legacy) stock is used only after all batched
+    healthy stock has been consumed.  Raises ``ship_blocked_by_recall`` when
+    healthy, non-recalled stock cannot cover the whole line.
+    """
+    free_total = _healthy_free_stock(conn, issue_row)
+    if free_total < quantity:
+        raise OrderError(
+            409,
+            "ship_blocked_by_recall",
+            "the recalled batches left too little healthy stock to complete "
+            "this order; the reservation is retained for restock or cancel",
+            {
+                "issue_id": issue_row["id"],
+                "required": quantity,
+                "healthy_available": max(0, free_total),
+                "quarantined": int(issue_row["quarantined_units"]),
+                "retry": "stock-in healthy copies and ship again, or cancel",
+            },
+        )
+
+    batch_rows = conn.execute(
+        "SELECT batch_no, created_at FROM issue_batches WHERE issue_id = ? "
+        "ORDER BY created_at, batch_no",
+        (issue_row["id"],),
+    ).fetchall()
+    candidates: list[str | None] = [row["batch_no"] for row in batch_rows]
+    candidates.append(None)  # unbatched legacy stock comes last
+
+    committed_by_batch = _committed_by_batch(conn, issue_row["id"])
+    chosen: list[tuple[str | None, int, int | None]] = []
+    remaining = quantity
+    for batch_no in candidates:
+        if remaining <= 0:
+            break
+        free = _batch_free_stock(conn, issue_row, batch_no, committed_by_batch)
+        if free <= 0:
+            continue
+        take = min(free, remaining)
+        recall = _recall_for_batch(conn, issue_row["id"], batch_no)
+        chosen.append(
+            (batch_no, take, int(recall["id"]) if recall is not None else None)
+        )
+        remaining -= take
+    if remaining > 0:  # pragma: no cover - free_total check above covers this
+        raise OrderError(
+            409,
+            "ship_blocked_by_recall",
+            "could not assemble healthy stock for this line",
+            {"issue_id": issue_row["id"], "missing": remaining},
+        )
+
+    for batch_no, qty, recall_id in chosen:
+        conn.execute(
+            """
+            INSERT INTO shipment_allocations (
+                order_no, issue_id, batch_no, quantity, recall_id,
+                shipped_units, returned_units, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+            """,
+            (order_no, issue_row["id"], batch_no, qty, recall_id, ts, ts),
+        )
+    return chosen
+
+
+def _allocation_rows(conn: sqlite3.Connection, order_no: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM shipment_allocations WHERE order_no = ?",
+        (order_no,),
+    ).fetchall()
+
+
+def _allocation_is_recalled(conn: sqlite3.Connection, alloc: sqlite3.Row) -> bool:
+    if alloc["recall_id"] is not None:
+        return True
+    return _recall_for_batch(conn, alloc["issue_id"], alloc["batch_no"]) is not None
+
+
+def _quarantine_released_allocations(
+    conn: sqlite3.Connection, order_no: str, issue_id: str, ts: str
+) -> int:
+    """Accepted shipment canceled: recalled copies come back to quarantine."""
+    total = 0
+    for alloc in _allocation_rows(conn, order_no):
+        if alloc["issue_id"] != issue_id:
+            continue
+        if not _allocation_is_recalled(conn, alloc):
+            continue
+        qty = int(alloc["quantity"])
+        recall = _recall_for_batch(conn, alloc["issue_id"], alloc["batch_no"])
+        if recall is None:  # pragma: no cover - recall_id implies a row
+            continue
+        conn.execute(
+            "UPDATE issues SET quarantined_units = quarantined_units + ?, "
+            "updated_at = ? WHERE id = ?",
+            (qty, ts, issue_id),
+        )
+        conn.execute(
+            "UPDATE issue_batches SET quarantined_units = quarantined_units + ?, "
+            "updated_at = ? WHERE issue_id = ? AND batch_no = ?",
+            (qty, ts, issue_id, alloc["batch_no"]),
+        )
+        conn.execute(
+            "UPDATE recalls SET quarantined_units = quarantined_units + ?, "
+            "updated_at = ? WHERE id = ?",
+            (qty, ts, recall["id"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO stock_movements (
+                idem_key, issue_id, batch_no, delta_total, delta_reserved,
+                delta_shipped, delta_quarantined, reason, ref_order_no,
+                created_at
+            ) VALUES (?, ?, ?, 0, 0, 0, ?, 'recall_cancel_quarantine', ?, ?)
+            """,
+            (
+                f"{order_no}:recall_quarantine:{issue_id}:"
+                f"{alloc['batch_no'] if alloc['batch_no'] is not None else 'unbatched'}",
+                issue_id,
+                alloc["batch_no"],
+                qty,
+                order_no,
+                ts,
+            ),
+        )
+        total += qty
+    return total
+
+
+# ---------------------------------------------------------------------------
+# Print-batch recalls
+# ---------------------------------------------------------------------------
+
+
+def _recall_dict(
+    conn: sqlite3.Connection, recall: sqlite3.Row
+) -> dict[str, Any]:
+    issue_id = recall["issue_id"]
+    batch_no = recall["batch_no"]
+
+    batch = conn.execute(
+        "SELECT * FROM issue_batches WHERE issue_id = ? AND batch_no = ?",
+        (issue_id, batch_no),
+    ).fetchone()
+
+    pending_alloc_rows = conn.execute(
+        """
+        SELECT sa.order_no, sa.issue_id, sa.batch_no, sa.quantity,
+               o.status, o.region_code
+        FROM shipment_allocations sa
+        JOIN replenishment_orders o ON o.order_no = sa.order_no
+        WHERE sa.issue_id = ? AND sa.batch_no = ? AND o.status = 'accepted'
+        ORDER BY sa.order_no
+        """,
+        (issue_id, batch_no),
+    ).fetchall()
+    pending_orders: list[dict[str, Any]] = []
+    for row in pending_alloc_rows:
+        pending_orders.append(
+            {
+                "order_no": row["order_no"],
+                "region_code": row["region_code"],
+                "status": "accepted",
+                "quantity": int(row["quantity"]),
+                "carrier_result": "undetermined",
+                "recalled_units": int(row["quantity"]),
+            }
+        )
+
+    shipped_alloc_rows = conn.execute(
+        """
+        SELECT sa.order_no, sa.issue_id, sa.batch_no, sa.quantity,
+               sa.returned_units, o.waybill_no, o.finalized_at, o.region_code
+        FROM shipment_allocations sa
+        JOIN replenishment_orders o ON o.order_no = sa.order_no
+        JOIN shipments s ON s.order_no = o.order_no
+        WHERE sa.issue_id = ? AND sa.batch_no = ? AND o.status = 'shipped'
+        ORDER BY sa.order_no
+        """,
+        (issue_id, batch_no),
+    ).fetchall()
+    waybills: list[dict[str, Any]] = []
+    shipped_recalled = 0
+    returned_total = 0
+    for row in shipped_alloc_rows:
+        shipped = int(row["quantity"])
+        returned = int(row["returned_units"])
+        shipped_recalled += shipped
+        returned_total += returned
+        waybills.append(
+            {
+                "order_no": row["order_no"],
+                "waybill_no": row["waybill_no"],
+                "region_code": row["region_code"],
+                "status": "shipped",
+                "shipped_at": row["finalized_at"],
+                "recalled_units": shipped,
+                "units_to_recover": shipped,
+                "returned_units": returned,
+                "outstanding_units": max(0, shipped - returned),
+            }
+        )
+
+    return {
+        "recall_id": int(recall["id"]),
+        "id": int(recall["id"]),
+        "issue_id": issue_id,
+        "publication_id": conn.execute(
+            "SELECT publication_id FROM issues WHERE id = ?", (issue_id,)
+        ).fetchone()["publication_id"],
+        "batch_no": batch_no,
+        "reason": recall["reason"],
+        "status": "active",
+        "batch_total_units": int(batch["total_units"]) if batch else 0,
+        "quarantined_units": int(recall["quarantined_units"]),
+        "affected_pending_orders": pending_orders,
+        "affected_pending_units": sum(p["quantity"] for p in pending_orders),
+        "shipped_waybills": waybills,
+        "shipped_recalled_units": shipped_recalled,
+        "returned_units": returned_total,
+        "outstanding_units": sum(w["outstanding_units"] for w in waybills),
+        "created_at": recall["created_at"],
+        "updated_at": recall["updated_at"],
+    }
+
+
+def create_recall(
+    conn: sqlite3.Connection,
+    issue_id: str,
+    batch_no: str | None,
+    reason: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Recall one print batch.  Idempotent per (issue_id, batch_no)."""
+    issue_id = clean_issue_id(issue_id)
+    batch = clean_batch_no(batch_no)
+    if batch is None:
+        raise OrderError(
+            422, "invalid_batch_no", "batch_no is required to recall print stock"
+        )
+    reason_text = (reason or "").strip()[:500]
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        issue_row = conn.execute(
+            "SELECT * FROM issues WHERE id = ?", (issue_id,)
+        ).fetchone()
+        if issue_row is None:
+            conn.execute("ROLLBACK")
+            raise rules_service.NotFoundError("issue")
+        batch_row = conn.execute(
+            "SELECT * FROM issue_batches WHERE issue_id = ? AND batch_no = ?",
+            (issue_id, batch),
+        ).fetchone()
+        if batch_row is None:
+            conn.execute("ROLLBACK")
+            raise OrderError(
+                422,
+                "unknown_batch",
+                f"issue {issue_id} has no print batch {batch}",
+                {"issue_id": issue_id, "batch_no": batch},
+            )
+
+        existing = conn.execute(
+            "SELECT * FROM recalls WHERE issue_id = ? AND batch_no = ?",
+            (issue_id, batch),
+        ).fetchone()
+        if existing is not None:
+            conn.execute("COMMIT")
+            return _recall_dict(conn, existing), False
+
+        ts = now_iso()
+        locked = conn.execute(
+            """
+            SELECT COALESCE(SUM(sa.quantity), 0) AS qty
+            FROM shipment_allocations sa
+            JOIN replenishment_orders o ON o.order_no = sa.order_no
+            WHERE sa.issue_id = ? AND sa.batch_no = ?
+              AND o.status IN ('accepted', 'shipped')
+            """,
+            (issue_id, batch),
+        ).fetchone()["qty"]
+        quarantine = max(
+            0,
+            int(batch_row["total_units"])
+            - int(batch_row["quarantined_units"])
+            - int(locked),
+        )
+
+        cur = conn.execute(
+            """
+            INSERT INTO recalls (
+                issue_id, batch_no, reason, quarantined_units,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (issue_id, batch, reason_text, quarantine, ts, ts),
+        )
+        recall_id = int(cur.lastrowid)
+
+        if quarantine > 0:
+            conn.execute(
+                "UPDATE issues SET quarantined_units = quarantined_units + ?, "
+                "updated_at = ? WHERE id = ?",
+                (quarantine, ts, issue_id),
+            )
+            conn.execute(
+                "UPDATE issue_batches SET quarantined_units = quarantined_units + ?, "
+                "updated_at = ? WHERE issue_id = ? AND batch_no = ?",
+                (quarantine, ts, issue_id, batch),
+            )
+            conn.execute(
+                """
+                INSERT INTO stock_movements (
+                    idem_key, issue_id, batch_no, delta_total, delta_reserved,
+                    delta_shipped, delta_quarantined, reason, created_at
+                ) VALUES (?, ?, ?, 0, 0, 0, ?, 'recall_quarantine', ?)
+                """,
+                (
+                    f"recall:{issue_id}:{batch}:quarantine",
+                    issue_id,
+                    batch,
+                    quarantine,
+                    ts,
+                ),
+            )
+        conn.execute("COMMIT")
+    except rules_service.ApiError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return _recall_dict(conn, _fetch_recall_row(conn, recall_id)), True
+
+
+def _fetch_recall_row(conn: sqlite3.Connection, recall_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM recalls WHERE id = ?", (recall_id,)).fetchone()
+    if row is None:
+        raise rules_service.NotFoundError("recall")
+    return row
+
+
+def get_recall(conn: sqlite3.Connection, recall_id: int) -> dict[str, Any]:
+    return _recall_dict(conn, _fetch_recall_row(conn, recall_id))
+
+
+def list_recalls(
+    conn: sqlite3.Connection,
+    issue_id: str | None = None,
+    batch_no: str | None = None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if issue_id:
+        clauses.append("issue_id = ?")
+        params.append(issue_id)
+    if batch_no:
+        clauses.append("batch_no = ?")
+        params.append(batch_no)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        f"SELECT * FROM recalls{where} ORDER BY id", params
+    ).fetchall()
+    return [_recall_dict(conn, row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Warehouse returns against a recall + waybill
+# ---------------------------------------------------------------------------
+
+
+def _canonical_return(
+    recall_id: int, order_no: str, lines: list[dict[str, Any]]
+) -> tuple[str, str]:
+    compact = sorted(
+        [
+            (line["issue_id"], line["batch_no"], int(line["quantity"]))
+            for line in lines
+        ],
+        key=lambda item: (item[0], item[1] or "", item[2]),
+    )
+    canonical = json.dumps(
+        {
+            "recall_id": recall_id,
+            "order_no": order_no,
+            "lines": compact,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return canonical, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def record_return(
+    conn: sqlite3.Connection,
+    return_no: str,
+    recall_id: int,
+    waybill_no: str | None = None,
+    order_no: str | None = None,
+    raw_lines: list[dict[str, Any]] | None = None,
+    quantity: Any = None,
+) -> tuple[dict[str, Any], bool]:
+    """Record physical returned copies for a recall + shipped waybill.
+
+    Partial returns are allowed.  The same return_no with identical content
+    is a replay; different content is a conflict.  Cumulative returned units
+    can never exceed the recalled batch units on that waybill.
+    """
+    return_no = clean_return_no(return_no)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        recall = _fetch_recall_row(conn, int(recall_id))
+
+        # Resolve the waybill / order inside the transaction.
+        if order_no:
+            order_no = clean_order_no(order_no)
+        if waybill_no:
+            waybill_no = str(waybill_no).strip()
+            shipment = conn.execute(
+                "SELECT * FROM shipments WHERE waybill_no = ?", (waybill_no,)
+            ).fetchone()
+            if shipment is None:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    404,
+                    "unknown_waybill",
+                    f"no shipped waybill {waybill_no}",
+                )
+            if order_no and shipment["order_no"] != order_no:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    409,
+                    "waybill_order_mismatch",
+                    "waybill_no and order_no refer to different shipments",
+                )
+            order_no = shipment["order_no"]
+        elif order_no:
+            shipment = conn.execute(
+                "SELECT * FROM shipments WHERE order_no = ?", (order_no,)
+            ).fetchone()
+            if shipment is None:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    404, "unknown_waybill", f"order {order_no} was never shipped"
+                )
+            waybill_no = shipment["waybill_no"]
+        else:
+            conn.execute("ROLLBACK")
+            raise OrderError(
+                422,
+                "waybill_required",
+                "waybill_no or order_no is required for a return",
+            )
+
+        order = conn.execute(
+            "SELECT * FROM replenishment_orders WHERE order_no = ?", (order_no,)
+        ).fetchone()
+        if order is None or order["status"] != STATUS_SHIPPED:
+            conn.execute("ROLLBACK")
+            raise OrderError(
+                409,
+                "return_not_shipped",
+                "returns can only be recorded against a confirmed shipment",
+                {"order_no": order_no, "status": order["status"] if order else None},
+            )
+
+        # The waybill must actually contain recalled units of this recall.
+        shipped_recalled = conn.execute(
+            """
+            SELECT sa.quantity, sa.id, sa.issue_id, sa.batch_no
+            FROM shipment_allocations sa
+            JOIN recalls r ON r.issue_id = sa.issue_id AND r.batch_no = sa.batch_no
+            WHERE sa.order_no = ? AND r.id = ?
+            """,
+            (order_no, recall["id"]),
+        ).fetchall()
+        if not shipped_recalled:
+            conn.execute("ROLLBACK")
+            raise OrderError(
+                409,
+                "waybill_not_affected",
+                "this waybill contains no shipped copies of the recalled batch",
+                {"order_no": order_no, "recall_id": int(recall["id"])},
+            )
+
+        if raw_lines is None or (isinstance(raw_lines, list) and not raw_lines):
+            if quantity is None:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    422, "invalid_return_lines", "return lines or quantity is required"
+                )
+            raw_lines = [{"quantity": quantity}]
+
+        if not isinstance(raw_lines, list):
+            conn.execute("ROLLBACK")
+            raise OrderError(422, "invalid_return_lines", "lines must be a list")
+
+        lines: list[dict[str, Any]] = []
+        seen: set[tuple[str, str | None]] = set()
+        for index, raw in enumerate(raw_lines):
+            if not isinstance(raw, dict):
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    422, "invalid_return_lines", f"line {index} must be an object"
+                )
+            qty = parse_positive_int(
+                first_key(raw, "quantity", "qty", "copies", "count", "amount", "units"),
+                "quantity",
+            )
+            line_issue = first_key(raw, "issue_id", "issue", "issue_code") or recall["issue_id"]
+            line_batch = first_key(raw, "batch_no", "batchNo", "batch", "print_batch")
+            line_batch = line_batch or recall["batch_no"]
+            if str(line_issue) != recall["issue_id"] or str(line_batch) != recall["batch_no"]:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    422,
+                    "return_line_mismatch",
+                    "return lines must refer to the recalled issue/batch",
+                    {
+                        "expected": {
+                            "issue_id": recall["issue_id"],
+                            "batch_no": recall["batch_no"],
+                        },
+                        "line": index,
+                    },
+                )
+            key = (recall["issue_id"], recall["batch_no"])
+            if key in seen:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    422,
+                    "duplicate_return_line",
+                    "duplicate issue/batch line; merge the quantities",
+                )
+            seen.add(key)
+            lines.append(
+                {
+                    "issue_id": recall["issue_id"],
+                    "batch_no": recall["batch_no"],
+                    "quantity": qty,
+                }
+            )
+
+        canonical, content_hash = _canonical_return(int(recall["id"]), order_no, lines)
+
+        existing = conn.execute(
+            "SELECT * FROM returns WHERE return_no = ?", (return_no,)
+        ).fetchone()
+        if existing is not None:
+            if existing["content_hash"] != content_hash:
+                conn.execute("ROLLBACK")
+                raise OrderError(
+                    409,
+                    "return_content_conflict",
+                    "return_no was already recorded with different content",
+                    {
+                        "return_no": return_no,
+                        "original_content": json.loads(existing["content_json"]),
+                    },
+                )
+            conn.execute("COMMIT")
+            return _return_dict(conn, existing), True
+
+        requested = sum(line["quantity"] for line in lines)
+        prior_rows = conn.execute(
+            """
+            SELECT sa.id, sa.quantity, sa.returned_units
+            FROM shipment_allocations sa
+            JOIN recalls r ON r.issue_id = sa.issue_id AND r.batch_no = sa.batch_no
+            WHERE sa.order_no = ? AND r.id = ?
+            """,
+            (order_no, recall["id"]),
+        ).fetchall()
+        prior_total = sum(int(row["returned_units"]) for row in prior_rows)
+        capacity = sum(int(row["quantity"]) for row in prior_rows)
+        if requested > capacity - prior_total:
+            conn.execute("ROLLBACK")
+            raise OrderError(
+                409,
+                "return_exceeds_shipped",
+                "cumulative returned copies would exceed the recalled batch "
+                "units shipped on this waybill",
+                {
+                    "recall_id": int(recall["id"]),
+                    "order_no": order_no,
+                    "waybill_no": waybill_no,
+                    "shipped_recalled_units": capacity,
+                    "already_returned": prior_total,
+                    "requested": requested,
+                    "remaining": max(0, capacity - prior_total),
+                },
+            )
+
+        ts = now_iso()
+        cur = conn.execute(
+            """
+            INSERT INTO returns (
+                return_no, recall_id, order_no, waybill_no,
+                content_hash, content_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                return_no,
+                int(recall["id"]),
+                order_no,
+                waybill_no,
+                content_hash,
+                canonical,
+                ts,
+            ),
+        )
+        return_id = int(cur.lastrowid)
+        for line in lines:
+            conn.execute(
+                """
+                INSERT INTO return_lines (
+                    return_id, issue_id, batch_no, quantity
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (return_id, line["issue_id"], line["batch_no"], line["quantity"]),
+            )
+
+        # Attribute the returned quantity to the waybill's recalled
+        # allocation(s).  Returned copies are counted separately: they never
+        # become orderable again and the original shipment record is kept.
+        remaining = requested
+        for row in prior_rows:
+            room = int(row["quantity"]) - int(row["returned_units"])
+            if remaining <= 0:
+                break
+            take = min(room, remaining)
+            if take <= 0:
+                continue
+            conn.execute(
+                "UPDATE shipment_allocations SET returned_units = returned_units + ?, "
+                "updated_at = ? WHERE id = ?",
+                (take, ts, row["id"]),
+            )
+            remaining -= take
+        if remaining > 0:  # pragma: no cover - capacity check above
+            conn.execute("ROLLBACK")
+            raise OrderError(
+                409, "return_exceeds_shipped", "return attribution failed"
+            )
+
+        conn.execute("COMMIT")
+    except rules_service.ApiError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return _return_dict(conn, _fetch_return_row(conn, return_id)), False
+
+
+def _fetch_return_row(conn: sqlite3.Connection, return_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM returns WHERE id = ?", (return_id,)).fetchone()
+    if row is None:
+        raise rules_service.NotFoundError("return")
+    return row
+
+
+def _return_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    line_rows = conn.execute(
+        "SELECT issue_id, batch_no, quantity FROM return_lines WHERE return_id = ? "
+        "ORDER BY issue_id, batch_no",
+        (row["id"],),
+    ).fetchall()
+    lines = [
+        {
+            "issue_id": lr["issue_id"],
+            "batch_no": lr["batch_no"],
+            "quantity": int(lr["quantity"]),
+        }
+        for lr in line_rows
+    ]
+    return {
+        "return_id": int(row["id"]),
+        "id": int(row["id"]),
+        "return_no": row["return_no"],
+        "recall_id": int(row["recall_id"]),
+        "order_no": row["order_no"],
+        "waybill_no": row["waybill_no"],
+        "lines": lines,
+        "total_units": sum(line["quantity"] for line in lines),
+        "created_at": row["created_at"],
+    }
+
+
+def list_returns(
+    conn: sqlite3.Connection,
+    recall_id: int | None = None,
+    order_no: str | None = None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if recall_id is not None:
+        clauses.append("recall_id = ?")
+        params.append(int(recall_id))
+    if order_no:
+        clauses.append("order_no = ?")
+        params.append(order_no)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        f"SELECT * FROM returns{where} ORDER BY id", params
+    ).fetchall()
+    return [_return_dict(conn, row) for row in rows]
+
 
 
 def list_issues(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -290,14 +1249,20 @@ def stock_in(
     note: str | None = None,
     publication_id: str | None = None,
     label: str | None = None,
+    batch_no: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Record replenished copies. Returns (issue, replayed).
 
     If the issue does not exist but ``publication_id`` is supplied, create
     the issue on the fly (warehouse stock-in commonly names a new period).
+
+    ``batch_no`` is optional: the same issue may be stocked in several print
+    batches, and stock-in without a batch number is unbatched stock (old
+    clients keep working; batch numbers are never guessed later).
     """
     issue_id = clean_issue_id(issue_id)
     qty = parse_positive_int(amount, "amount")
+    batch = clean_batch_no(batch_no)
     idem = f"stockin:{idempotency_key}" if idempotency_key else f"stockin:auto:{uuid.uuid4().hex}"
 
     conn.execute("BEGIN IMMEDIATE")
@@ -341,14 +1306,27 @@ def stock_in(
         )
         if updated.rowcount != 1:  # pragma: no cover - guarded by SELECT above
             raise OrderError(500, "stock_update_failed", "could not record stock")
+        if batch is not None:
+            conn.execute(
+                """
+                INSERT INTO issue_batches (
+                    issue_id, batch_no, total_units, quarantined_units,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, 0, ?, ?)
+                ON CONFLICT(issue_id, batch_no) DO UPDATE SET
+                    total_units = total_units + excluded.total_units,
+                    updated_at = excluded.updated_at
+                """,
+                (issue_id, batch, qty, ts, ts),
+            )
         conn.execute(
             """
             INSERT INTO stock_movements (
-                idem_key, issue_id, delta_total, delta_reserved, delta_shipped,
-                reason, created_at
-            ) VALUES (?, ?, ?, 0, 0, ?, ?)
+                idem_key, issue_id, batch_no, delta_total, delta_reserved,
+                delta_shipped, delta_quarantined, reason, created_at
+            ) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?)
             """,
-            (idem, issue_id, qty, note or "warehouse_stock_in", ts),
+            (idem, issue_id, batch, qty, note or "warehouse_stock_in", ts),
         )
         conn.execute("COMMIT")
     except rules_service.ApiError:
@@ -527,7 +1505,9 @@ def create_order(
             conn.execute("COMMIT")
             return get_order(conn, order_no), False
 
-        # Whole-order acceptance: every line must currently have enough stock.
+        # Whole-order acceptance: every line must currently have enough
+        # *healthy* stock.  Recalled copies are already quarantined and new
+        # orders can never draw on them.
         stock_shortfalls: list[dict[str, Any]] = []
         for line in resolved:
             row = line["issue_row"]
@@ -535,6 +1515,7 @@ def create_order(
                 int(row["total_units"])
                 - int(row["reserved_units"])
                 - int(row["shipped_units"])
+                - int(row["quarantined_units"])
             )
             if available < line["quantity"]:
                 stock_shortfalls.append(
@@ -603,7 +1584,8 @@ def create_order(
                 UPDATE issues
                 SET reserved_units = reserved_units + ?, updated_at = ?
                 WHERE id = ?
-                  AND total_units - reserved_units - shipped_units >= ?
+                  AND total_units - reserved_units - shipped_units
+                      - quarantined_units >= ?
                 """,
                 (line["quantity"], ts, line["issue_id"], line["quantity"]),
             )
@@ -618,9 +1600,10 @@ def create_order(
             conn.execute(
                 """
                 INSERT INTO stock_movements (
-                    idem_key, issue_id, delta_total, delta_reserved,
-                    delta_shipped, reason, ref_order_no, created_at
-                ) VALUES (?, ?, 0, ?, 0, 'order_reserve', ?, ?)
+                    idem_key, issue_id, batch_no, delta_total, delta_reserved,
+                    delta_shipped, delta_quarantined, reason, ref_order_no,
+                    created_at
+                ) VALUES (?, ?, NULL, 0, ?, 0, 0, 'order_reserve', ?, ?)
                 """,
                 (
                     f"{order_no}:reserve:{line['issue_id']}",
@@ -664,7 +1647,8 @@ def represent_order(
     line_rows = conn.execute(
         """
         SELECT ol.issue_id, ol.publication_id, ol.quantity,
-               i.label, i.total_units, i.reserved_units, i.shipped_units
+               i.label, i.total_units, i.reserved_units, i.shipped_units,
+               i.quarantined_units
         FROM order_lines ol
         JOIN issues i ON i.id = ol.issue_id
         WHERE ol.order_no = ?
@@ -672,6 +1656,32 @@ def represent_order(
         """,
         (order_no,),
     ).fetchall()
+
+    allocation_rows = conn.execute(
+        """
+        SELECT sa.issue_id, sa.batch_no, sa.quantity, sa.recall_id,
+               sa.shipped_units, sa.returned_units,
+               (SELECT 1 FROM recalls r
+                WHERE r.issue_id = sa.issue_id AND r.batch_no = sa.batch_no
+                LIMIT 1) AS batch_recalled
+        FROM shipment_allocations sa
+        WHERE sa.order_no = ?
+        ORDER BY sa.issue_id, sa.batch_no IS NULL, sa.batch_no
+        """,
+        (order_no,),
+    ).fetchall()
+    allocations_by_issue: dict[str, list[dict[str, Any]]] = {}
+    for ar in allocation_rows:
+        allocations_by_issue.setdefault(ar["issue_id"], []).append(
+            {
+                "batch_no": ar["batch_no"],
+                "quantity": int(ar["quantity"]),
+                "recalled": ar["recall_id"] is not None
+                or ar["batch_recalled"] is not None,
+                "shipped": int(ar["shipped_units"]),
+                "returned": int(ar["returned_units"]),
+            }
+        )
 
     lines: list[dict[str, Any]] = []
     total_qty = 0
@@ -681,7 +1691,8 @@ def represent_order(
         total = int(lr["total_units"])
         reserved = int(lr["reserved_units"])
         shipped = int(lr["shipped_units"])
-        available = total - reserved - shipped
+        quarantined = int(lr["quarantined_units"])
+        available = max(0, total - reserved - shipped - quarantined)
         status = row["status"]
         if status == STATUS_SHIPPED:
             order_reserved, order_shipped = 0, qty
@@ -689,6 +1700,7 @@ def represent_order(
             order_reserved, order_shipped = 0, 0
         else:
             order_reserved, order_shipped = qty, 0
+        allocations = allocations_by_issue.get(lr["issue_id"], [])
         lines.append(
             {
                 "issue_id": lr["issue_id"],
@@ -700,19 +1712,26 @@ def represent_order(
                 "ordered_quantity": qty,
                 "order_reserved": order_reserved,
                 "order_shipped": order_shipped,
+                # Packing decided at first shipment acceptance; empty until
+                # the shipment is accepted (never guessed for old orders).
+                "batches": allocations,
+                "allocations": allocations,
                 # The issue's current global (shared-across-regions) counts.
                 "available": available,
                 "reserved": reserved,
                 "shipped": shipped,
+                "quarantined": quarantined,
                 "issue_available": available,
                 "issue_reserved": reserved,
                 "issue_shipped": shipped,
+                "issue_quarantined": quarantined,
                 "issue": {
                     "issue_id": lr["issue_id"],
                     "total": total,
                     "available": available,
                     "reserved": reserved,
                     "shipped": shipped,
+                    "quarantined": quarantined,
                 },
             }
         )
@@ -857,6 +1876,25 @@ def prepare_ship(conn: sqlite3.Connection, order_no: str) -> dict[str, Any]:
                     {"violations": violations, "retry": "ship again later or cancel"},
                 )
 
+            # Freeze the packing at first acceptance: the batches/units used
+            # never change afterwards, and a recalled batch is excluded.
+            all_lines = conn.execute(
+                "SELECT issue_id, quantity FROM order_lines WHERE order_no = ? "
+                "ORDER BY issue_id",
+                (order_no,),
+            ).fetchall()
+            try:
+                for lr in all_lines:
+                    issue_row = conn.execute(
+                        "SELECT * FROM issues WHERE id = ?", (lr["issue_id"],)
+                    ).fetchone()
+                    _allocate_healthy_batches(
+                        conn, order_no, issue_row, int(lr["quantity"]), ts
+                    )
+            except OrderError as exc:
+                conn.execute("ROLLBACK")
+                raise exc
+
             check_json = json.dumps(
                 {"checked_at": ts, "allowed": True, "publications": publications},
                 ensure_ascii=False,
@@ -882,7 +1920,8 @@ def prepare_ship(conn: sqlite3.Connection, order_no: str) -> dict[str, Any]:
             return {"action": "dispatch_ship"}
 
         # status == accepted: an already-accepted shipment is not re-judged by
-        # later rule changes; just make another idempotent carrier attempt.
+        # later rule changes and its frozen packing is replayed as-is; just
+        # make another idempotent carrier attempt.
         conn.execute(
             """
             UPDATE replenishment_orders
@@ -1091,6 +2130,37 @@ def settle_carrier_outcome(
             )
             if cur.rowcount != 1:  # pragma: no cover - lock + WHERE guard
                 raise OrderError(409, "settle_conflict", "order changed during settlement")
+
+            # Actual batch shipment record: the original carrier verdict and
+            # the packing frozen at acceptance are the source of truth.
+            conn.execute(
+                """
+                INSERT INTO shipments (order_no, waybill_no, region_code, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(order_no) DO NOTHING
+                """,
+                (order_no, final_waybill, row["region_code"], ts),
+            )
+            allocation_sums: dict[str, int] = {}
+            for alloc in _allocation_rows(conn, order_no):
+                qty = int(alloc["quantity"])
+                allocation_sums[alloc["issue_id"]] = (
+                    allocation_sums.get(alloc["issue_id"], 0) + qty
+                )
+                conn.execute(
+                    """
+                    UPDATE shipment_allocations
+                    SET shipped_units = ?, updated_at = ?
+                    WHERE order_no = ? AND issue_id = ? AND batch_no IS ?
+                    """,
+                    (
+                        qty,
+                        ts,
+                        order_no,
+                        alloc["issue_id"],
+                        alloc["batch_no"],
+                    ),
+                )
             for lr in line_rows:
                 qty = int(lr["quantity"])
                 updated = conn.execute(
@@ -1111,9 +2181,10 @@ def settle_carrier_outcome(
                 conn.execute(
                     """
                     INSERT INTO stock_movements (
-                        idem_key, issue_id, delta_total, delta_reserved,
-                        delta_shipped, reason, ref_order_no, created_at
-                    ) VALUES (?, ?, 0, ?, ?, 'ship_finalized', ?, ?)
+                        idem_key, issue_id, batch_no, delta_total,
+                        delta_reserved, delta_shipped, delta_quarantined,
+                        reason, ref_order_no, created_at
+                    ) VALUES (?, ?, NULL, 0, ?, ?, 0, 'ship_finalized', ?, ?)
                     """,
                     (
                         f"{order_no}:ship:{lr['issue_id']}",
@@ -1139,6 +2210,9 @@ def settle_carrier_outcome(
                 raise OrderError(409, "settle_conflict", "order changed during settlement")
             for lr in line_rows:
                 qty = int(lr["quantity"])
+                # Recalled copies that were already locked into this accepted
+                # shipment go into quarantine; the rest simply releases.
+                _quarantine_released_allocations(conn, order_no, lr["issue_id"], ts)
                 updated = conn.execute(
                     """
                     UPDATE issues
@@ -1155,9 +2229,10 @@ def settle_carrier_outcome(
                 conn.execute(
                     """
                     INSERT INTO stock_movements (
-                        idem_key, issue_id, delta_total, delta_reserved,
-                        delta_shipped, reason, ref_order_no, created_at
-                    ) VALUES (?, ?, 0, ?, 0, 'cancel_carrier', ?, ?)
+                        idem_key, issue_id, batch_no, delta_total,
+                        delta_reserved, delta_shipped, delta_quarantined,
+                        reason, ref_order_no, created_at
+                    ) VALUES (?, ?, NULL, 0, ?, 0, 0, 'cancel_carrier', ?, ?)
                     """,
                     (
                         f"{order_no}:carrier_cancel:{lr['issue_id']}",
@@ -1167,6 +2242,9 @@ def settle_carrier_outcome(
                         ts,
                     ),
                 )
+            conn.execute(
+                "DELETE FROM shipment_allocations WHERE order_no = ?", (order_no,)
+            )
 
         conn.execute("COMMIT")
     except rules_service.ApiError:

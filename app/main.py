@@ -93,6 +93,10 @@ def root() -> dict[str, object]:
             "recovery_run": "POST /api/admin/recover",
             "issues": "GET/POST /api/issues",
             "issue_stock_in": "POST /api/issues/{issue_id}/stock-in",
+            "issue_batches": "GET /api/issues/{issue_id}/batches",
+            "recalls": "POST /api/recalls, GET /api/recalls/{recall_id}",
+            "issue_recall": "POST /api/issues/{issue_id}/recalls",
+            "returns": "POST /api/returns, GET /api/returns",
         },
         "reader_header": "X-Reader-Id is required by the old form/save API",
     }

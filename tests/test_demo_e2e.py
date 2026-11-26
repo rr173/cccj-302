@@ -32,3 +32,15 @@ def test_demo_orders_script_passes():
     )
     assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-4000:]
     assert "演示完成：所有断言通过" in proc.stdout
+
+
+def test_demo_recall_script_passes():
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "demo_recall.py")],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-4000:]
+    assert "召回演示完成：所有断言通过" in proc.stdout
